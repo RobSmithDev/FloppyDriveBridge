@@ -19,11 +19,36 @@
 * https://github.com/RobSmithDev/FloppyDriveBridge
 */
 
+// [FIX6-WIN] The diagnostic log (FIX2/FIX5) uses getenv/fopen; MSVC treats C4996 as an error in this project
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <sstream>
 #include <vector>
 #include <queue>
 #include <cstring>
+#include <cstdlib>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "GreaseWeazleInterface.h"
+#include <chrono>
+
+// [FIX5-S1] Diagnostic log lives in CommonBridgeTemplate.cpp
+void fbLogExternal(const char* tag, const char* fmt, ...);
+
+// [FIX5-S2a] Fast abort of a running read. Enabled with FLOPPYBRIDGE_ABORTSEEK=1.
+// Without it the bridge keeps the old behaviour: an abort only discards data while the
+// Greaseweazle finishes the whole ReadFlux (~260 ms), so a seek waits for that.
+static bool fbFastAbortEnabled() {
+	static int v = -1;
+	if (v < 0) {
+		const char* e = getenv("FLOPPYBRIDGE_ABORTSEEK");
+		v = (e && e[0] == '0') ? 0 : 1;   // [2.1] default ON; FLOPPYBRIDGE_ABORTSEEK=0 = original behaviour
+		fbLogExternal("CONF", "S2a fast abort (FLOPPYBRIDGE_ABORTSEEK) = %s", v ? "ON" : "off");
+	}
+	return v == 1;
+}
 #include "RotationExtractor.h"
 #include "pll.h"
 
@@ -159,6 +184,40 @@ GWResponse GreaseWeazleInterface::openPort(const std::string& comPort, DriveSele
 	applyCommTimeouts(false);
 
 	m_comPort.purgeBuffers();
+
+	// [FIX9] If the previous session was closed while the Greaseweazle was still streaming flux (emulator closed while
+	// the drive was reading), the device is still busy and keeps sending flux bytes. Those bytes were then taken as the
+	// reply to GetInfo/Reset/... and the first tracks after the restart were garbage (Cannon Fodder: stripes on boot).
+	// The official gw tools always send the ClearComms signal (baud 10000, then back) on connect - do the same.
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		bool cleared = m_comPort.setRawBaudRate(10000);
+		if (cleared) cleared = (m_comPort.configurePort(config) == SerialIO::Response::rOK);
+		unsigned char tmp[256];
+		unsigned long drained = 0;
+		auto lastData = std::chrono::steady_clock::now();
+		for (;;) {
+			const auto now = std::chrono::steady_clock::now();
+			unsigned int waiting = m_comPort.getBytesWaiting();
+			if (waiting) {
+				if (waiting > sizeof(tmp)) waiting = sizeof(tmp);
+				drained += m_comPort.read(tmp, waiting);
+				lastData = now;
+			}
+			else {
+				if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastData).count() > 20) break;
+#ifdef _WIN32
+				Sleep(1);
+#else
+				usleep(1000);
+#endif
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count() > 1000) break;
+		}
+		m_comPort.purgeBuffers();
+		fbLogExternal("OPEN", "[FIX9] ClearComms on open: %s, %lu stale bytes drained, took %lld ms", cleared ? "OK" : "FAILED (baud)", drained,
+			(long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+	}
 
 	// Lets ask GW it's firmware version
 	Ack response = Ack::Okay;
@@ -704,6 +763,32 @@ void write28bit(int value, std::vector<unsigned char>& output) {
 	output.push_back(1 | ((value >> 20) & 255));
 }
 
+// [FIX13] Optional DD write precompensation override for tests: FLOPPYBRIDGE_PRECOMP=<ns>, -1 (unset) = original 140 ns
+static int fbPrecompOverride() {
+	static int v = -2;
+	if (v == -2) {
+		const char* e = getenv("FLOPPYBRIDGE_PRECOMP");
+		v = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : -1;
+		if (v > 500) v = 500;
+		if (v >= 0) fbLogExternal("CONF", "[FIX13] DD write precomp (FLOPPYBRIDGE_PRECOMP) = %d ns%s", v, v == 0 ? " (OFF)" : "");
+		else fbLogExternal("CONF", "[FIX13] DD write precomp (FLOPPYBRIDGE_PRECOMP) = default 140 ns");
+	}
+	return v;
+}
+
+// [FIX17] DD write bit cell in ns (FLOPPYBRIDGE_WRITECELL, default 1974 since 2026-12-20; original 2000). A real PAL Amiga writes 1973.5 ns cells
+// (and gw's amiga.amigados format writes ~1.97 us too); tracks written at 2000 ns were not read by an A500 (bugs/006).
+static int fbWriteCellDD() {
+	static int v = -1;
+	if (v < 0) {
+		const char* e = getenv("FLOPPYBRIDGE_WRITECELL");
+		v = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : 1974;   // [FIX17] default = PAL Amiga cell (was 2000); FLOPPYBRIDGE_WRITECELL=2000 restores the original
+		if (v < 1800 || v > 2200) v = 1974;
+		fbLogExternal("CONF", "[FIX17] DD write bit cell (FLOPPYBRIDGE_WRITECELL) = %d ns", v);
+	}
+	return v;
+}
+
 // Write data to the disk
 GWResponse GreaseWeazleInterface::writeCurrentTrackPrecomp(const unsigned char* mfmData, const uint16_t numBytes, const bool writeFromIndexPulse, bool usePrecomp) {
 	std::vector<unsigned char> outputBuffer;
@@ -715,7 +800,15 @@ GWResponse GreaseWeazleInterface::writeCurrentTrackPrecomp(const unsigned char* 
 
 	const int nfa_thresh = (int)((float)150e-6 * (float)m_gwVersionInformation.sample_freq);
 	const int nfa_period = (int)((float)1.25e-6 * (float)m_gwVersionInformation.sample_freq);
-	const int precompTime = m_inHDMode ? 70 : 140;   // Amiga default precomp amount (140ns)
+	int precompTime = m_inHDMode ? 70 : 140;   // Amiga default precomp amount (140ns)
+	// [FIX13] FLOPPYBRIDGE_PRECOMP=<ns> overrides the DD precomp amount (0 = no precomp). Default unchanged (140 ns).
+	{
+		const int ov = fbPrecompOverride();
+		if (ov >= 0 && !m_inHDMode) {
+			precompTime = ov;
+			if (ov == 0) usePrecomp = false;
+		}
+	}
 	int extraTimeFromPrevious = 0;
 
 	// Re-encode the data into our format and apply precomp. 
@@ -734,7 +827,7 @@ GWResponse GreaseWeazleInterface::writeCurrentTrackPrecomp(const unsigned char* 
 		if (count > 5) count = 5;  // max we support 01, 001, 0001, 00001
 		
 		// Calculate the time for this in nanoseconds
-		int timeInNS = extraTimeFromPrevious + (count * (m_inHDMode ? 1000 : 2000));     // 2=4000, 3=6000, 4=8000, (5=10000 although is isn't strictly allowed)
+		int timeInNS = extraTimeFromPrevious + (count * (m_inHDMode ? 1000 : fbWriteCellDD()));   // [FIX17]     // 2=4000, 3=6000, 4=8000, (5=10000 although is isn't strictly allowed)
 
 		if (usePrecomp) {
 			const unsigned char BitSeq5 = (sequence & 0x3E);  // extract these bits 00111110 - bit 3 is the ACTUAL bit
@@ -951,7 +1044,12 @@ GWResponse GreaseWeazleInterface::readData(PLL::BridgePLL& pll) {
 	PLLData pllData;
 	pllData.freq = m_gwVersionInformation.sample_freq;
 
+	bool fbFastAborted = false;  // [FIX5-S2a]
 	do {
+		// [FIX5-S2a] Abort requested (seek / side change): stop the Greaseweazle now instead of waiting for the read to finish
+		if (m_shouldAbortReading && fbFastAbortEnabled()) {
+			if (clearCommsAbortRead()) { fbFastAborted = true; break; }
+		}
 		// More efficient to read several bytes in one go		
 		uint32_t bytesAvailable = m_comPort.getBytesWaiting();
 		if (bytesAvailable < 1) bytesAvailable = 1;
@@ -979,6 +1077,12 @@ GWResponse GreaseWeazleInterface::readData(PLL::BridgePLL& pll) {
 	} while (!zeroDetected);
 
 	applyCommTimeouts(false);
+
+	// [FIX5-S2a] Read was cut short with ClearComms: there is no flux status to fetch
+	if (fbFastAborted) {
+		if (!m_motorIsEnabled) selectDrive(false);
+		return GWResponse::drOK;
+	}
 
 	// Check for errors
 	response = Ack::Okay;
@@ -1011,9 +1115,11 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 		header.max_index_linger = nSecToTicks((210 * 1000 * 1000) + extraTime, m_gwVersionInformation.sample_freq);
 	}
 	else {
-		header.ticks = nSecToTicks((210 * 1000 * 1000) + extraTime, m_gwVersionInformation.sample_freq);
-		header.max_index = 0;
-		header.max_index_linger = 0;
+		// [FIX23] Normally we stop the read as soon as one revolution is complete (from any position). If the join can't be found the
+		// extractor switches to the index, so the read must be able to continue until a full index to index revolution was received.
+		header.ticks = 0;
+		header.max_index = 1;
+		header.max_index_linger = nSecToTicks((210 * 1000 * 1000) + extraTime, m_gwVersionInformation.sample_freq);
 	}
 	
 	m_shouldAbortReading = false;
@@ -1027,12 +1133,16 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 	selectDrive(true);
 
 	// Write request
+	const auto fbReadStart = std::chrono::steady_clock::now();  // [FIX5-S1]
+	bool fbFirstBytes = false, fbFirstRev = false;              // [FIX5-S1]
 	Ack response = Ack::Okay;
 	if (!sendCommand(Cmd::ReadFlux, (void*)&header, sizeof(header), response)) {
 		if (!m_motorIsEnabled) selectDrive(false);
 		return GWResponse::drReadResponseFailed;
 	}
 	int32_t failCount = 0;
+	fbLogExternal("RDLY", "ReadFlux sent (index mode %d), command round-trip %lld us", (int)(header.max_index != 0),
+		(long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - fbReadStart).count());
 
 	// Buffer to read into
 	unsigned char tempReadBuffer[64] = { 0 };
@@ -1043,7 +1153,12 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 	PLLData pllData;
 	pllData.freq = m_gwVersionInformation.sample_freq;
 
+	bool fbFastAborted = false;  // [FIX5-S2a]
 	do {
+		// [FIX5-S2a] Abort requested (seek / side change): stop the Greaseweazle now instead of waiting for the read to finish
+		if (m_shouldAbortReading && fbFastAbortEnabled()) {
+			if (clearCommsAbortRead()) { fbFastAborted = true; break; }
+		}
 		// More efficient to read several bytes in one go		
 		uint32_t bytesAvailable = m_comPort.getBytesWaiting();
 		if (bytesAvailable < 1) bytesAvailable = 1;
@@ -1054,6 +1169,12 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 			if (failCount > 10) break;
 		}
 		else failCount = 0;
+
+		// [FIX5-S1] How long until the first flux bytes arrive over USB?
+		if ((bytesRead) && (!fbFirstBytes)) {
+			fbFirstBytes = true;
+			fbLogExternal("RDLY", "first flux bytes after %lld us", (long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - fbReadStart).count());
+		}
 
 		// If theres this many we can process as this is the maximum we need to process
 		if ((!m_shouldAbortReading) && (bytesRead)) {
@@ -1070,6 +1191,10 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 				uint32_t bits = 0;
 				// Go!
 				if (pll.extractRotation(firstOutputBuffer, bits, maxOutputSize)) {
+					if (!fbFirstRev) {  // [FIX5-S1] time to a complete, index-aligned revolution (what the emulator waits for today)
+						fbFirstRev = true;
+						fbLogExternal("RDLY", "first full revolution after %lld us (%u bits)", (long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - fbReadStart).count(), bits);
+					}
 					if (!onRotation(&firstOutputBuffer, bits)) {
 						// And if the callback says so we stop. - unsupported at present
 						abortReadStreaming();
@@ -1086,6 +1211,12 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 
 	applyCommTimeouts(false);
 
+	// [FIX5-S2a] Read was cut short with ClearComms: there is no flux status to fetch
+	if (fbFastAborted) {
+		if (!m_motorIsEnabled) selectDrive(false);
+		return GWResponse::drOK;
+	}
+
 	// Check for errors
 	response = Ack::Okay;
 	sendCommand(Cmd::GetFluxStatus, nullptr, 0, response);
@@ -1101,6 +1232,86 @@ GWResponse GreaseWeazleInterface::readRotation(PLL::BridgePLL& pll, const unsign
 	case Ack::Okay: return GWResponse::drOK;
 	default: return  GWResponse::drReadResponseFailed;
 	}
+}
+
+// [FIX5-S2a] Stop a running ReadFlux at once.
+// Setting the line to 10000 baud is the Greaseweazle "ClearComms" control signal (see ControlCmd in the
+// host tools, usb.py). The firmware then calls floppy_configure(): the read ends, buffered flux is dropped,
+// and it waits for the next command. Motor, drive select and head position are not touched.
+// No status packet is sent for the aborted read, so we drain whatever is still in flight.
+bool GreaseWeazleInterface::clearCommsAbortRead() {
+	const auto t0 = std::chrono::steady_clock::now();
+	if (!m_comPort.setRawBaudRate(10000)) {
+		fbLogExternal("ABRT", "ClearComms FAILED (cannot set baud 10000) -> old behaviour");
+		return false;
+	}
+	SerialIO::Configuration config;
+	config.baudRate = 9600;
+	config.ctsFlowControl = false;
+	if (m_comPort.configurePort(config) != SerialIO::Response::rOK) {
+		fbLogExternal("ABRT", "ClearComms: restoring 9600 baud FAILED");
+		return false;
+	}
+
+	// Drain bytes that were already on their way (stop after 3 ms of silence, 40 ms at most)
+	unsigned char tmp[256];
+	unsigned long drained = 0;
+	auto lastData = std::chrono::steady_clock::now();
+	for (;;) {
+		const auto now = std::chrono::steady_clock::now();
+		unsigned int waiting = m_comPort.getBytesWaiting();
+		if (waiting) {
+			if (waiting > sizeof(tmp)) waiting = sizeof(tmp);
+			drained += m_comPort.read(tmp, waiting);
+			lastData = now;
+		}
+		else {
+			if (std::chrono::duration_cast<std::chrono::microseconds>(now - lastData).count() > 3000) break;
+#ifdef _WIN32
+			Sleep(0);
+#else
+			usleep(200);
+#endif
+		}
+		if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count() > 40) break;
+	}
+	m_comPort.purgeBuffers();
+
+	// [FIX5-S2a.2] Make sure the command channel is back in sync. Left-over flux bytes that arrive late would
+	// otherwise be taken as the reply to the next command (seen as endless "read error 1" in the first S2a test).
+	// GetInfo must return exactly the same 32 bytes we got when the port was opened, with nothing after it.
+	int tries = 0;
+	bool synced = false;
+	for (tries = 1; tries <= 10 && !synced; tries++) {
+		Ack r = Ack::Okay;
+		if (sendCommand(Cmd::GetInfo, (unsigned char)GetInfo::Firmware, r) && (r == Ack::Okay)) {
+			unsigned char info[32];
+			if ((m_comPort.read(info, 32) == 32) && (memcmp(info, &m_gwVersionInformation, 32) == 0) && (m_comPort.getBytesWaiting() == 0)) synced = true;
+		}
+		if (!synced) {
+			// Wait for silence again, then throw everything away
+			auto quietStart = std::chrono::steady_clock::now();
+			for (;;) {
+				unsigned int waiting = m_comPort.getBytesWaiting();
+				if (waiting) {
+					if (waiting > sizeof(tmp)) waiting = sizeof(tmp);
+					drained += m_comPort.read(tmp, waiting);
+					quietStart = std::chrono::steady_clock::now();
+				}
+				else if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - quietStart).count() > 5000) break;
+#ifdef _WIN32
+				Sleep(1);
+#else
+				usleep(500);
+#endif
+			}
+			m_comPort.purgeBuffers();
+		}
+	}
+
+	fbLogExternal("ABRT", "ClearComms: read stopped, %lu bytes drained, sync %s after %d tries, took %lld us", drained, synced ? "OK" : "FAILED", tries - 1,
+		(long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+	return true;
 }
 
 // Attempt to abort reading

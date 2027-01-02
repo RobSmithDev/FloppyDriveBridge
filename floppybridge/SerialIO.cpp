@@ -546,6 +546,33 @@ void SerialIO::closePort() {
 #endif
 }
 
+#if !defined(_WIN32) && defined(__linux__)
+extern "C" int fbLinuxSetCustomBaud(int fd, unsigned int baud);  // [FIX5-S2a] serial_baud_linux.cpp
+#endif
+
+// [FIX5-S2a] Set a non-standard baud rate only
+bool SerialIO::setRawBaudRate(unsigned int baudRate) {
+	if (!isPortOpen()) return false;
+#ifdef FTDI_D2XX_AVAILABLE
+	if (m_ftdi.isOpen()) return false;   // not a CDC device, no ClearComms
+#endif
+#ifdef _WIN32
+	DCB dcb;
+	memset(&dcb, 0, sizeof(dcb));
+	dcb.DCBlength = sizeof(dcb);
+	if (!GetCommState(m_portHandle, &dcb)) return false;
+	dcb.BaudRate = baudRate;
+	return SetCommState(m_portHandle, &dcb) != 0;
+#elif defined(__APPLE__)
+	speed_t sp = baudRate;
+	return ioctl(m_portHandle, IOSSIOSPEED, &sp) != -1;
+#elif defined(__linux__)
+	return fbLinuxSetCustomBaud(m_portHandle, baudRate) == 0;
+#else
+	return false;
+#endif
+}
+
 // Changes the configuration on the port
 SerialIO::Response SerialIO::configurePort(const Configuration& configuration) {
 	if (!isPortOpen()) return Response::rUnknownError;

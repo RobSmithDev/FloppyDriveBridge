@@ -48,7 +48,8 @@
 #define OVERLAP_SEQUENCE_MATCHES				1024
 
 // When looking for overlap for indexes it doesn't need anywhere near as much data checking
-#define OVERLAP_SEQUENCE_MATCHES_INDEXMODE		1024
+// [FIX26] Was 1024: too short inside repeating data (e.g. a zero filled sector), where many positions look the same. This is longer than a sector
+#define OVERLAP_SEQUENCE_MATCHES_INDEXMODE		5120
 
 // How many incorrect alignment values are allowed before switching to index mode
 #define MAX_BAD_VALUES_BEFORE_SWITCH            4
@@ -180,9 +181,11 @@ private:
 	// Finds the overlap between the start of the data and where we currently are
 	uint32_t getOverlapPosition(uint32_t& numberOfBadMatches) const;
 
-	// is almost identical
-	uint32_t getTrueIndexPosition(uint32_t nextRevolutionStart,
-		uint32_t startingPoint = INDEX_NOT_FOUND);
+	// [FIX26] Finds where data that starts with these sequences is, close to 'expected'. Returns the offset from 'expected'
+	int32_t findNearby(const MFMSequence* wanted, uint32_t wantedLength, uint32_t base, uint32_t length, uint32_t expected, bool& found) const;
+
+	// Finds the start of the revolution based on what we saw at the index in previous revolutions. The revolution is at 'base', 'length' long
+	uint32_t getTrueIndexPosition(uint32_t base, uint32_t length, uint32_t physicalIndex);
 public:
 	RotationExtractor();
 	virtual ~RotationExtractor();

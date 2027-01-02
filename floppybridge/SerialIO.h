@@ -133,6 +133,10 @@ public:
 	// Changes the configuration on the port
 	Response configurePort(const Configuration& configuration);
 
+	// [FIX5-S2a] Set a non-standard baud rate only (no other changes). Used for the Greaseweazle
+	// "ClearComms" signal (baud 10000), which makes the firmware stop a running ReadFlux at once.
+	bool setRawBaudRate(unsigned int baudRate);
+
 	// Attempts to write some data to the port.  Returns how much it actually wrote.
 	unsigned int write(const void* data, unsigned int dataLength);
 
