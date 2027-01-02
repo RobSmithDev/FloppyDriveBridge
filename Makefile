@@ -10,6 +10,7 @@ SOURCE  = floppybridge/ArduinoFloppyBridge.cpp \
           floppybridge/GreaseWeazleInterface.cpp \
           floppybridge/RotationExtractor.cpp \
           floppybridge/SerialIO.cpp \
+          floppybridge/serial_baud_linux.cpp \
           floppybridge/SuperCardProBridge.cpp \
           floppybridge/SuperCardProInterface.cpp \
           windows/FloppyBridge.cpp

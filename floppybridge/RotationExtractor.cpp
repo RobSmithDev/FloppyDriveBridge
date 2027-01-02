@@ -31,6 +31,13 @@
 
 #include "RotationExtractor.h"
 #include <cstring>
+#include <algorithm>
+#include <vector>
+
+// [FIX22] How far (in MFM sequences) from the physical index the true start is searched
+#define INDEX_NEAR_SEARCH 64
+// [FIX23] How far (in MFM sequences) from the expected end of the revolution the join is searched (about 2% of a revolution)
+#define OVERLAP_JOIN_SEARCH 768
 
 RotationExtractor::RotationExtractor() : m_sequences(new MFMSequenceInfo[MAX_REVOLUTION_SEQUENCES]),
 										 m_initialSequences(
@@ -46,6 +53,33 @@ RotationExtractor::~RotationExtractor() {
 // Finds the overlap between the start of the data and where we currently are.  The returned position is where the NEXT revolution starts
 uint32_t RotationExtractor::getOverlapPosition(uint32_t& numberOfBadMatches) const {
 	numberOfBadMatches = 0;
+
+	// [FIX23] 1024 sequences are not enough inside repeating data (e.g. a zero filled sector): many positions match perfectly and
+	// the first one found was used, so the revolution came out up to 100+ bits too long or short and the sector at the join was lost.
+	// Compare everything we have after the end of the revolution instead. That is longer than a sector, so the match is unique.
+	if (m_sequencePos > m_revolutionReadyAt + (OVERLAP_JOIN_SEARCH * 2) + OVERLAP_SEQUENCE_MATCHES) {
+		const uint32_t length = m_sequencePos - m_revolutionReadyAt - OVERLAP_JOIN_SEARCH;
+		uint32_t bestBad = 0xFFFFFFFF, bestStart = m_revolutionReadyAt;
+		bool ambiguous = false;
+		for (uint32_t distance = 0; distance <= OVERLAP_JOIN_SEARCH; distance++) {
+			for (uint32_t side = 0; side < (distance ? 2U : 1U); side++) {
+				if (side && (distance > m_revolutionReadyAt)) continue;
+				const uint32_t start = side ? m_revolutionReadyAt - distance : m_revolutionReadyAt + distance;
+				uint32_t bad = 0;
+				for (uint32_t pos = 0; (pos < length) && (bad <= bestBad); pos++)
+					if (m_sequences[pos].mfm != m_sequences[start + pos].mfm) bad++;
+				if (bad < bestBad) {
+					bestBad = bad;
+					bestStart = start;
+					ambiguous = false;
+				}
+				else if (bad == bestBad) ambiguous = true;
+			}
+		}
+		// If it isn't clear where the join is then the caller falls back to using the index
+		numberOfBadMatches = ambiguous ? OVERLAP_SEQUENCE_MATCHES : bestBad;
+		return bestStart;
+	}
 
 	int bestScore = OVERLAP_SEQUENCE_MATCHES / 2;     // must have *some* kind of match to be worthy
 	uint32_t bestScoreIndex = m_revolutionReadyAt;
@@ -105,76 +139,110 @@ uint32_t RotationExtractor::getOverlapPosition(uint32_t& numberOfBadMatches) con
 	return bestScoreIndex;
 }
 
-// Finds the true start position of the INDEX pulse based on previous revolutions.  This is a lot like the above function
-uint32_t RotationExtractor::getTrueIndexPosition(const uint32_t nextRevolutionStart, const uint32_t startingPoint)
-{
-	// Where to start from
-	const uint32_t firstPoint = startingPoint == INDEX_NOT_FOUND ? (m_sequenceIndex == INDEX_NOT_FOUND ? 0 : m_sequenceIndex) : startingPoint;
+// [FIX26] Compares as bits, not as sequences: at the place where a write ended one pulse more or less may be seen each time. That moves all
+// sequences after it by one, but hardly changes the number of bits.
+// Even the number of bits can change by one or two there, so the data may 'slip' while comparing, which costs points. Without this the best
+// match was a place 2-5 bits away, where the long gap after the end of the write fitted better, and the sector on the index lost those bits (bugs/023).
+// 'length' is the size of the revolution that starts at 'base' and is treated as a circle. 0 = not a circle, only data up to m_sequencePos is used
+int32_t RotationExtractor::findNearby(const MFMSequence* wanted, uint32_t wantedLength, const uint32_t base, const uint32_t length, const uint32_t expected, bool& found) const {
+	found = false;
+	const int32_t radius = INDEX_NEAR_SEARCH;
+	if (length ? (length <= (uint32_t)radius * 2) : ((expected < (uint32_t)radius) || (expected + radius >= m_sequencePos))) return 0;
 
-	// First. Do we actually have a 'index marker' buffer?
-	if (!m_indexSequence.valid) {
-		// Not valid means we make it, and take our index as "true"
-		m_indexSequence.valid = true;
-		for (uint32_t pos = 0; pos < OVERLAP_SEQUENCE_MATCHES_INDEXMODE; pos++)
-			m_indexSequence.sequences[pos] = m_sequences[(firstPoint + pos) % nextRevolutionStart].mfm;
+	const auto addBits = [](std::vector<uint8_t>& bits, const MFMSequence mfm) {
+		const int zeros = mfm == MFMSequence::mfm000 ? 3 : (int)mfm;
+		bits.insert(bits.end(), zeros, 0);
+		if (mfm != MFMSequence::mfm000) bits.push_back(1);
+	};
 
-		return firstPoint;
-	}
+	std::vector<uint8_t> want, have;
+	want.reserve(wantedLength * 4);
+	for (uint32_t pos = 0; pos < wantedLength; pos++) addBits(want, wanted[pos]);
 
-	int bestScore = OVERLAP_SEQUENCE_MATCHES_INDEXMODE / 4;     // must have *some* kind of match to be worthy
-	uint32_t bestScoreIndex = firstPoint;
-
-	// Working back from the mid-point
-	for (uint32_t midPoint = 0; midPoint < OVERLAP_SEQUENCE_MATCHES_INDEXMODE * (OVERLAP_EXTRA_BUFFER - 1); midPoint++) {
-
-		// Count the number of matching sequences
-		int scoreL = 0;
-		int scoreR = 0;
-		const int startPositionR = firstPoint + midPoint;
-		const int startPositionL = firstPoint - midPoint;
-
-		// If this happens then nothing is going to work
-		if (startPositionL + OVERLAP_SEQUENCE_MATCHES_INDEXMODE >= (int32_t)m_sequencePos) continue;
-		if (startPositionR + OVERLAP_SEQUENCE_MATCHES_INDEXMODE >= (int32_t)m_sequencePos) {
-			if (startPositionL >= 0) {
-				for (uint32_t pos = 0; pos < OVERLAP_SEQUENCE_MATCHES_INDEXMODE; pos++) {
-					if (m_indexSequence.sequences[pos] == m_sequences[startPositionL + pos].mfm) scoreL++;
-				}
-			}
-			else continue;
-		}
+	// Everything that could be needed, and at which bit each of the possible places starts
+	std::vector<uint32_t> placeStart;
+	const uint32_t total = wantedLength + (radius * 2);
+	have.reserve(total * 4);
+	for (uint32_t pos = 0; pos < total; pos++) {
+		if (pos <= (uint32_t)radius * 2) placeStart.push_back((uint32_t)have.size());
+		if (length) addBits(have, m_sequences[base + ((expected - base + length - radius + pos) % length)].mfm);
 		else {
-			if (startPositionL >= 0) {
-				for (uint32_t pos = 0; pos < OVERLAP_SEQUENCE_MATCHES_INDEXMODE; pos++) {
-					if (m_indexSequence.sequences[pos] == m_sequences[startPositionR + pos].mfm) scoreR++;
-					if (m_indexSequence.sequences[pos] == m_sequences[startPositionL + pos].mfm) scoreL++;
-				}
-			}
-			else {
-				for (uint32_t pos = 0; pos < OVERLAP_SEQUENCE_MATCHES_INDEXMODE; pos++) {
-					if (m_indexSequence.sequences[pos] == m_sequences[startPositionR + pos].mfm) scoreR++;
-				}
-			}
+			if (expected - radius + pos >= m_sequencePos) break;
+			addBits(have, m_sequences[expected - radius + pos].mfm);
 		}
+	}
+	if ((placeStart.size() <= (size_t)radius * 2) || (have.size() <= placeStart.back())) return 0;
+	const uint32_t compare = (uint32_t)std::min<size_t>(want.size(), have.size() - placeStart.back());
+	if (compare < 2048) return 0;
 
-		// A perfect score short-circuits the rest of the loop		
-		if (scoreL > bestScore) {
-			bestScore = scoreL;
-			bestScoreIndex = startPositionL;
-		}
-		if (scoreR > bestScore) {
-			bestScore = scoreR;
-			bestScoreIndex = startPositionR;
-		}
+	// Data as 64 bit words: 'wantWords' one after another, 'haveWords' starting at every bit
+	const uint32_t words = compare / 64;
+	std::vector<uint64_t> wantWords(words), haveWords(have.size());
+	for (uint32_t pos = 0; pos < words * 64; pos++) wantWords[pos / 64] = (wantWords[pos / 64] << 1) | want[pos];
+	uint64_t window = 0;
+	for (uint32_t pos = 0; pos < have.size(); pos++) {
+		window = (window << 1) | have[pos];
+		if (pos >= 63) haveWords[pos - 63] = window;
+	}
+	const auto countBits = [](uint64_t v) -> uint32_t {
+		v = v - ((v >> 1) & 0x5555555555555555ULL);
+		v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
+		return (uint32_t)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+	};
 
-		if (bestScore == OVERLAP_SEQUENCE_MATCHES_INDEXMODE) return bestScoreIndex;
+	const int32_t maxSlip = 4;               // bits, in each direction
+	const uint32_t slipCost = 16;            // for each bit
+	uint32_t bestCost = compare / 8;         // data in the wrong place differs in about 40% of the bits
+	int32_t best = 0;
+	for (int32_t distance = 0; distance <= radius; distance++) {
+		for (int32_t side = 0; side < (distance ? 2 : 1); side++) {
+			const int32_t offset = side ? -distance : distance;
+			const int32_t start = (int32_t)placeStart[offset + radius];
+			uint32_t cost[(maxSlip * 2) + 1];
+			for (int32_t slip = -maxSlip; slip <= maxSlip; slip++) cost[slip + maxSlip] = slip ? 0x00FFFFFF : (uint32_t)distance / 4;
+			for (uint32_t word = 0; word < words; word++) {
+				// It may slip before each word
+				for (int32_t s = 1; s <= maxSlip * 2; s++) cost[s] = std::min(cost[s], cost[s - 1] + slipCost);
+				for (int32_t s = (maxSlip * 2) - 1; s >= 0; s--) cost[s] = std::min(cost[s], cost[s + 1] + slipCost);
+				uint32_t lowest = 0xFFFFFFFF;
+				for (int32_t s = 0; s <= maxSlip * 2; s++) {
+					const int32_t from = start + (int32_t)(word * 64) + s - maxSlip;
+					if ((from >= 0) && (from + 64 <= (int32_t)have.size())) cost[s] += countBits(wantWords[word] ^ haveWords[from]);
+					else cost[s] += 64;
+					lowest = std::min(lowest, cost[s]);
+				}
+				if (lowest >= bestCost) break;
+			}
+			const uint32_t total = *std::min_element(cost, cost + (maxSlip * 2) + 1);
+			if (total < bestCost) {
+				bestCost = total;
+				best = offset;
+				found = true;
+			}
+		}
+	}
+	return best;
+}
+
+// Finds the true start position of the INDEX pulse based on previous revolutions, so that all revolutions of a track start at the same bit.
+// [FIX26] This used to search up to 5120 sequences away from the index if there was no good match next to it. In index mode that cut
+// thousands of bits off the revolution (94114 instead of 101056) when the index came just after the start of the read, as the data just before
+// it was not there to be matched. A game that updated the track then lost a sector (bugs/022).
+uint32_t RotationExtractor::getTrueIndexPosition(const uint32_t base, const uint32_t length, const uint32_t physicalIndex) {
+	if (!length) return base;
+	const uint32_t index = base + ((physicalIndex - base) % length);
+
+	if (m_indexSequence.valid) {
+		bool found;
+		const int32_t offset = findNearby(m_indexSequence.sequences, OVERLAP_SEQUENCE_MATCHES_INDEXMODE, base, length, index, found);
+		if (found) return base + ((index - base + length + offset) % length);
 	}
 
-	// If we got here then there wasn't a perfect match.  This would only happen if:
-	// 1. The drive speed is broken!
-	// 2. The overlap is unformatted, in which case it doesn't really matter anyway
-	// 3. The disk/head is damaged or dirty, so then there's no hope anyway
-	return bestScoreIndex;
+	// First time, or the data at the index isn't what it was: trust the physical index and remember what is there now
+	m_indexSequence.valid = true;
+	for (uint32_t pos = 0; pos < OVERLAP_SEQUENCE_MATCHES_INDEXMODE; pos++)
+		m_indexSequence.sequences[pos] = m_sequences[base + ((index - base + pos) % length)].mfm;
+	return index;
 }
 
 // Write a bit into the stream
@@ -338,17 +406,20 @@ bool RotationExtractor::extractRotation(MFMSample* output, uint32_t& outputBits,
 			m_nextSequenceIndex = s;
 		}
 
-		// Step 1: Find where the first index position is
-		uint32_t revolutionStart = m_useSimpleMode ? m_sequenceIndex : getTrueIndexPosition(INDEX_NOT_FOUND, m_sequenceIndex);
+		// [FIX26] Step 1: The two index pulses jitter by a few bits, so find where the data really starts to repeat
+		const uint32_t revolutionStart = m_sequenceIndex;
+		uint32_t nextRevolutionStart = m_nextSequenceIndex;
+		uint32_t firstSample = revolutionStart;
+		if (!m_useSimpleMode) {
+			const uint32_t available = std::min<uint32_t>(m_sequencePos - m_nextSequenceIndex, m_nextSequenceIndex - m_sequenceIndex);
+			std::vector<MFMSequence> start(std::min<uint32_t>(available, OVERLAP_SEQUENCE_MATCHES_INDEXMODE));
+			for (uint32_t pos = 0; pos < start.size(); pos++) start[pos] = m_sequences[revolutionStart + pos].mfm;
+			bool found;
+			const int32_t offset = findNearby(start.data(), (uint32_t)start.size(), 0, 0, m_nextSequenceIndex, found);
+			if (found) nextRevolutionStart += offset;
 
-		// Step 2: find out where the next one is
-		uint32_t nextRevolutionStart = m_useSimpleMode ? m_nextSequenceIndex : getTrueIndexPosition(INDEX_NOT_FOUND, m_nextSequenceIndex);
-
-		// This *should* never happen.
-		if (nextRevolutionStart < revolutionStart) {
-			uint32_t tmp = revolutionStart;
-			revolutionStart = nextRevolutionStart;
-			nextRevolutionStart = tmp;
+			// Step 2: now we have exactly one revolution, a circle. Find where on it the previous revolutions started
+			firstSample = getTrueIndexPosition(revolutionStart, nextRevolutionStart - revolutionStart, m_sequenceIndex);
 		}
 
 		// Markers
@@ -358,9 +429,9 @@ bool RotationExtractor::extractRotation(MFMSample* output, uint32_t& outputBits,
 		// Work out revolution time anyway
 		uint32_t rTime = 0;
 
-		// Step 3: output.  Data goes from 0 to nextRevolutionStart-1, but we need to output from indexPosition
+		// Step 3: output.  Data goes from revolutionStart to nextRevolutionStart-1, but we need to output from firstSample
 		for (uint32_t pos = 0; pos < totalSamples; pos++) {
-			const MFMSequenceInfo& sequence = m_sequences[(pos + revolutionStart) % m_sequencePos];
+			const MFMSequenceInfo& sequence = m_sequences[revolutionStart + ((pos + firstSample - revolutionStart) % totalSamples)];
 			rTime += sequence.timeNS;
 			
 #ifdef OUTPUT_TIME_IN_NS
@@ -375,7 +446,8 @@ bool RotationExtractor::extractRotation(MFMSample* output, uint32_t& outputBits,
 			if (sequence.mfm != MFMSequence::mfm000)
 				writeStreamBit(output, outputStreamPos, outputStreamBit, true, bitTime, maxBufferSizeBytes);
 #else
-			const uint32_t speed = ((uint32_t)(usePLLTime ? sequence.pllTimeNS : sequence.timeNS) * 100) / (((uint32_t)sequence.mfm + 2) * 2000);
+			// [FIX24] mfm01 is 2 bits, mfm001 is 3 bits... so it's +1 (was +2, which made the speed depend on the data: 67% to 80%)
+			const uint32_t speed = ((uint32_t)(usePLLTime ? sequence.pllTimeNS : sequence.timeNS) * 100) / (((sequence.mfm == MFMSequence::mfm000) ? 3 : (uint32_t)sequence.mfm + 1) * 2000);
 
 			// And write the output stream
 			uint32_t bitsToWrite = (uint32_t)sequence.mfm;
@@ -436,7 +508,7 @@ bool RotationExtractor::extractRotation(MFMSample* output, uint32_t& outputBits,
 		}
 
 		// Step 2: wind it back to the INDEX position
-		uint32_t indexPosition = getTrueIndexPosition(nextRevolutionStart);
+		uint32_t indexPosition = getTrueIndexPosition(0, nextRevolutionStart, m_sequenceIndex == INDEX_NOT_FOUND ? 0 : m_sequenceIndex);
 
 		// This shouldn't be needed
 		if (nextRevolutionStart > m_sequencePos) nextRevolutionStart = m_sequencePos;
@@ -463,7 +535,8 @@ bool RotationExtractor::extractRotation(MFMSample* output, uint32_t& outputBits,
 				writeStreamBit(output, outputStreamPos, outputStreamBit, true, bitTime, maxBufferSizeBytes);
 
 #else
-			const uint32_t speed = ((uint32_t)(usePLLTime ? sequence.pllTimeNS : sequence.timeNS) * 100) / (((uint32_t)sequence.mfm + 2) * 2000);
+			// [FIX24] mfm01 is 2 bits, mfm001 is 3 bits... so it's +1 (was +2, which made the speed depend on the data: 67% to 80%)
+			const uint32_t speed = ((uint32_t)(usePLLTime ? sequence.pllTimeNS : sequence.timeNS) * 100) / (((sequence.mfm == MFMSequence::mfm000) ? 3 : (uint32_t)sequence.mfm + 1) * 2000);
 
 			// And write the output stream
 			uint32_t bitsToWrite = (uint32_t)sequence.mfm;

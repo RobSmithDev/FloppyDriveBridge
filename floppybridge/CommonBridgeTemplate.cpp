@@ -24,16 +24,107 @@
 //
 
 
+// [FIX6-WIN] The diagnostic log (FIX2/FIX5) uses getenv/fopen; MSVC treats C4996 as an error in this project
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <thread>
 #include <functional>
 #include <queue>
 #include <chrono>
 #include <cstring>
+#include <atomic>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdarg>
+#include <mutex>
+
 
 #include "floppybridge_abstract.h"
 #include "CommonBridgeTemplate.h"
+#include "writeSeam.h"
 #include "RotationExtractor.h"
 #include "SerialIO.h"
+
+// [FIX2-LOG] Diagnostic event log. Enabled only when the environment variable FLOPPYBRIDGE_LOG holds a file path,
+// e.g.  FLOPPYBRIDGE_LOG=/tmp/fb.log amiberry
+static FILE* g_fbLog = nullptr;
+static bool g_fbLogChecked = false;
+static std::mutex g_fbLogLock;
+static std::chrono::time_point<std::chrono::steady_clock> g_fbLogStart;
+
+// [FIX5-S1] Lines go to a 1 MB stdio buffer that is flushed at most every 100 ms (no background thread,
+// so nothing can run after the library is unloaded), instead of a disk write per line.
+static std::chrono::time_point<std::chrono::steady_clock> g_fbLastFlush;
+static bool fbLogOn() {
+	if (!g_fbLogChecked) {
+		std::lock_guard lock(g_fbLogLock);
+		if (!g_fbLogChecked) {
+			const char* path = getenv("FLOPPYBRIDGE_LOG");
+			if (path && path[0]) {
+				g_fbLog = fopen(path, "w");
+				g_fbLogStart = std::chrono::steady_clock::now();
+				if (g_fbLog) {
+					setvbuf(g_fbLog, nullptr, _IOFBF, 1 << 20);
+					fprintf(g_fbLog, "FloppyBridge diagnostic log (fix1+fix2+fix3+fix5-S2a.2), timestamps in seconds.microseconds\n");
+					fflush(g_fbLog);
+				}
+			}
+			g_fbLogChecked = true;
+		}
+	}
+	return g_fbLog != nullptr;
+}
+
+static void fbLogV(const char* tag, const char* fmt, va_list args) {
+	if (!fbLogOn()) return;
+	const long long us = (long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_fbLogStart).count();
+	std::lock_guard lock(g_fbLogLock);
+	fprintf(g_fbLog, "%6lld.%06lld %-4s ", us / 1000000, us % 1000000, tag);
+	vfprintf(g_fbLog, fmt, args);
+	fputc('\n', g_fbLog);
+	if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_fbLastFlush).count() >= 100) {
+		fflush(g_fbLog);
+		g_fbLastFlush = std::chrono::steady_clock::now();
+	}
+}
+
+static void fbLog(const char* tag, const char* fmt, ...) {
+	va_list args;
+	va_start(args, fmt);
+	fbLogV(tag, fmt, args);
+	va_end(args);
+}
+
+// [FIX5-S1] Same log, callable from the device interface files
+void fbLogExternal(const char* tag, const char* fmt, ...) {
+	va_list args;
+	va_start(args, fmt);
+	fbLogV(tag, fmt, args);
+	va_end(args);
+}
+
+// [FIX20b] physical writes queued or in progress (writeShortToBuffer clears m_writePending, so it cannot be used)
+static std::atomic<int> fbHwWritesInFlight{ 0 };
+
+static long long fbMsSince(const std::chrono::time_point<std::chrono::steady_clock>& t) {
+	return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
+}
+
+static long long fbUsSince(const std::chrono::time_point<std::chrono::steady_clock>& t) {
+	return (long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count();
+}
+
+static const char* fbModeName(FloppyBridge::BridgeMode m) {
+	switch (m) {
+	case FloppyBridge::BridgeMode::bmFast: return "Normal";
+	case FloppyBridge::BridgeMode::bmCompatible: return "Compatible";
+	case FloppyBridge::BridgeMode::bmTurboAmigaDOS: return "Turbo";
+	case FloppyBridge::BridgeMode::bmStalling: return "Stalling";
+	default: return "?";
+	}
+}
 
 #ifdef HIGH_RESOLUTION_MODE
 HIGH_RESOLUTION_MODE is not required and just uses up more memory(revolution extractor)
@@ -178,6 +269,7 @@ void CommonBridgeTemplate::switchDiskSide(const bool side) {
 	DiskSurface incommingSide = side ? DiskSurface::dsUpper : DiskSurface::dsLower;
 
 	if (incommingSide != m_floppySide) {
+		fbLog("SIDE", "cyl %d side %d  cached=%d", m_currentTrack, side ? 1 : 0, (int)m_mfmRead[m_currentTrack][side ? 1 : 0].current.ready);
 		resetWriteBuffer();
 		m_floppySide = incommingSide;
 		if (!m_mfmRead[m_currentTrack][(int)m_floppySide].current.ready) {
@@ -207,7 +299,9 @@ void CommonBridgeTemplate::queueCommand(const QueueCommand command, const bool o
 }
 
 // Add to queue
-void CommonBridgeTemplate::pushOntoQueue(const QueueInfo& info, const bool shouldAbortStreaming, bool insertAtStart) {
+void CommonBridgeTemplate::pushOntoQueue(const QueueInfo& infoIn, const bool shouldAbortStreaming, bool insertAtStart) {
+	QueueInfo info = infoIn;
+	info.queuedAt = std::chrono::steady_clock::now();  // [FIX5-S2a]
 	{
 		std::lock_guard lock(m_queueProtect);
 		if (insertAtStart) m_queue.push_front(info); else m_queue.push_back(info);
@@ -237,6 +331,14 @@ bool CommonBridgeTemplate::processQueue() {
 	// Special exit condition
 	if (cmd.command == QueueCommand::qcTerminate) {
 		return true;
+	}
+
+	// [FIX5-S2a] How long did a seek / side change wait before the drive thread could act on it?
+	if (g_fbLog && ((cmd.command == QueueCommand::qcGotoToTrack) || (cmd.command == QueueCommand::qcSelectDiskSide))) {
+		if (cmd.command == QueueCommand::qcGotoToTrack)
+			fbLog("QLAT", "seek to cyl %d side %d started %lld us after the emulator asked", cmd.option.i >> 1, cmd.option.i & 1, fbUsSince(cmd.queuedAt));
+		else
+			fbLog("QLAT", "side %d select started %lld us after the emulator asked", cmd.option.b ? 1 : 0, fbUsSince(cmd.queuedAt));
 	}
 
 	processCommand(cmd);
@@ -308,6 +410,7 @@ void CommonBridgeTemplate::mainThread() {
 			if (isReadyForManualDiskCheck() && m_queue.empty()) {
 
 				// Monitor for disk
+				fbLog("DCHK", "manual disk check (supportsDiskChange=%d)", (int)supportsDiskChange());
 				if (!supportsDiskChange()) {
 					diskInDrive = attemptToDetectDiskChange();
 				}
@@ -327,6 +430,8 @@ void CommonBridgeTemplate::mainThread() {
 				m_firstTrackMode = !(m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].current.ready || m_mfmRead[m_actualCurrentCylinder][1-(int)m_actualFloppySide].current.ready);
 				m_motorSpinningUp = false;
 				m_motorIsReady = true;
+				m_hwMotorSpinning = true;  // [FIX3]
+				fbLog("HWMO", "motor READY after %lld ms, firstTrackMode=%d", (long long)timePassed, (int)m_firstTrackMode);
 			}
 		}
 
@@ -335,6 +440,7 @@ void CommonBridgeTemplate::mainThread() {
 			diskInDrive = getDiskChangeStatus(false);
 
 		if (lastDiskState != diskInDrive) {
+			fbLog("DISK", "disk %s", diskInDrive ? "INSERTED" : "REMOVED (cache cleared)");
 			// Erase track cache 
 			if (!diskInDrive) {
 				resetMFMCache();
@@ -456,39 +562,84 @@ void CommonBridgeTemplate::checkSmartSpeed(const int cylinder, const DiskSurface
 
 // Save a new disk side and switch it in if it can be
 void CommonBridgeTemplate::saveNextBuffer(const int cylinder, const DiskSurface side) {
+	MFMCaches& cache = m_mfmRead[cylinder][(int)side];
 
-	// Save the new buffer
+	// [PATCH] Check smart speed BEFORE the buffer is flagged ready, so the emulator thread can't be swapping it meanwhile
+	if ((m_useSmartSpeed) && (!cache.next.ready) && (cache.next.amountReadInBits > 0)) {
+		checkSmartSpeed(cylinder, side, cache.next);
+	}
+
+	bool wentLive = false;
 	{
 		std::lock_guard lock(m_switchBufferLock);
-		if (m_mfmRead[cylinder][(int)side].next.amountReadInBits) {
-			m_mfmRead[cylinder][(int)side].next.ready = true;
-		}
-		else {
-			// Shouldn't be able to ever get here
-			m_mfmRead[cylinder][(int)side].next.ready = false;
-		}
-	}
+		cache.next.ready = cache.next.amountReadInBits > 0;
 
-	// Stop of the above blocked the buffer
-	if (!m_mfmRead[cylinder][(int)side].next.ready) return;
-
-	// Check if this track should allow smartSpeed
-	if (m_useSmartSpeed) {
-		checkSmartSpeed(cylinder, side, m_mfmRead[cylinder][(int)side].next);
-	}
-
-	// Go live now?
-	if (!m_mfmRead[cylinder][(int)side].current.ready) {
-
-		internalSwitchCylinder(cylinder, side);
-
-		// This test *should* always be true
-		if ((cylinder == m_currentTrack) && (side == m_floppySide)) {
-			std::lock_guard lock(m_readBufferAvailableLock);
-			m_readBufferAvailable = true;
-			m_readBufferAvailableFlag.notify_one();
+		// [PATCH] Decide AND perform the go-live under the same lock (previously the test was done unlocked)
+		if ((cache.next.ready) && (!cache.current.ready)) {
+			internalSwitchCylinderLocked(cylinder, side);
+			wentLive = true;
 		}
 	}
+
+	if (wentLive) fbLog("LIVE", "cyl %d side %d  %d bits  (emulator on cyl %d side %d, %lld ms since seek)", cylinder, (int)side,
+		m_mfmRead[cylinder][(int)side].current.amountReadInBits, m_currentTrack, (int)m_floppySide, fbMsSince(m_lastSeek));
+	// [FIX19] Opt-in (FLOPPYBRIDGE_FASTFIRST=1): after motor-on / disk insert (first-track mode) the emulator got no data until
+	// BOTH sides of the first cylinder had been read (~0.7 s after spin-up, ~1.2 s after motor on). X-Copy gives up after ~1 s and
+	// reports "no disk" on the first Start (bugs/008). End first-track mode as soon as the track the emulator is on has gone live.
+	static int fbFastFirst = -1;
+	if (fbFastFirst < 0) {
+		const char* e = getenv("FLOPPYBRIDGE_FASTFIRST");
+		fbFastFirst = (e && e[0] == '0') ? 0 : 1;   // [2.1] default ON; FLOPPYBRIDGE_FASTFIRST=0 = original behaviour
+		fbLog("CONF", "[FIX19] end first-track mode when the current track goes live (FLOPPYBRIDGE_FASTFIRST) = %s", fbFastFirst ? "ON" : "off");
+	}
+	if ((fbFastFirst == 1) && (wentLive) && (m_firstTrackMode) && (cylinder == m_currentTrack) && (side == m_floppySide)) {
+		m_firstTrackMode = false;
+		fbLog("FRST", "[FIX19] first-track mode ended early: cyl %d side %d live, %lld ms since motor on", cylinder, (int)side, fbMsSince(m_dbgMotorOnTime));
+	}
+	if ((wentLive) && (cylinder == m_currentTrack) && (side == m_floppySide)) {
+		std::lock_guard lock(m_readBufferAvailableLock);
+		m_readBufferAvailable = true;
+		m_readBufferAvailableFlag.notify_one();
+	}
+}
+
+// [FIX24] Copy protections like Copylock (Cannon Fodder disk 2, cyl 0 side 1) have sectors written about 5% faster and slower and
+// measure how long they take to read. Such a track is now delivered with its real timing. All other tracks are delivered a little
+// faster than a real drive (71%), which is the speed they always had because of the calculation error in RotationExtractor.
+#ifndef OUTPUT_TIME_IN_NS
+#ifndef HIGH_RESOLUTION_MODE
+static void fbPrepareTrackSpeed(const int cylinder, const int side, RotationExtractor::MFMSample* data, const unsigned int bytes) {
+	const unsigned int windowBytes = 512;
+	unsigned int lowest = 0xFFFFFFFF, highest = 0;
+	for (unsigned int start = 0; start + windowBytes <= bytes; start += windowBytes / 2) {
+		unsigned int total = 0;
+		for (unsigned int pos = 0; pos < windowBytes; pos++) total += data[start + pos].speed;
+		lowest = std::min(lowest, total);
+		highest = std::max(highest, total);
+	}
+	// More than 6% between the fastest and the slowest part? A drive's own speed only wobbles by 1-2%
+	if ((highest) && ((highest - lowest) * 100ULL > lowest * 6ULL)) {
+		fbLog("PROT", "[FIX24] cyl %d side %d has variable bit timing (%u%% to %u%%), served with its real timing", cylinder, side, lowest / windowBytes, highest / windowBytes);
+		return;
+	}
+	for (unsigned int pos = 0; pos < bytes; pos++) data[pos].speed = 71;
+}
+#endif
+#endif
+
+// [PATCH] Copy a finished revolution from the private scratch buffer into the shared 'next' buffer
+void CommonBridgeTemplate::publishRevolution(const int cylinder, const DiskSurface side, const unsigned int dataLengthInBits) {
+	MFMCache& dest = m_mfmRead[cylinder][(int)side].next;
+	unsigned int bytes = (dataLengthInBits + 7) / 8;
+	if (bytes > MFM_BUFFER_MAX_TRACK_LENGTH) bytes = MFM_BUFFER_MAX_TRACK_LENGTH;
+	fbPrepareTrackSpeed(cylinder, (int)side, m_readScratch, bytes);  // [FIX24]
+	{
+		std::lock_guard lock(m_switchBufferLock);
+		dest.ready = false;
+		memcpy(dest.mfmBuffer, m_readScratch, bytes * sizeof(RotationExtractor::MFMSample));
+		dest.amountReadInBits = (int)std::min<unsigned int>(dataLengthInBits, bytes * 8);
+	}
+	saveNextBuffer(cylinder, side);
 }
 
 // Handle reading the disk data in the background while the queue is idle
@@ -521,7 +672,18 @@ void CommonBridgeTemplate::handleBackgroundDiskRead() {
 	uint32_t trackRead = 0;
 
 	// Switch this depending on whats going on
-	m_extractor.setAlwaysUseIndex(m_firstTrackMode || (m_bridgeMode == FloppyBridge::BridgeMode::bmCompatible) || (m_bridgeMode == FloppyBridge::BridgeMode::bmStalling));
+	// [FIX10] Experimental (FLOPPYBRIDGE_NORMALINDEX=1): Normal/Turbo also cut revolutions at the physical index, like Compatible.
+	// Disks written from SCP/IPF by gw have the track splice at the index; cutting elsewhere puts the seam between two
+	// different revolutions inside game data (Cannon Fodder disk 1, cyl 1 side 1: loader loops, stripes).
+	static int fbNormalIndex = -1;
+	if (fbNormalIndex < 0) {
+		const char* e = getenv("FLOPPYBRIDGE_NORMALINDEX");
+		fbNormalIndex = (e && e[0] == '1') ? 1 : 0;   // [FIX23] default 0 = read from any position, join checked, result still starts at the index; 1 = 2.1 behaviour (waits for the index)
+		fbLog("CONF", "FIX10 index-aligned revolutions in Normal (FLOPPYBRIDGE_NORMALINDEX) = %s", fbNormalIndex ? "ON" : "off ([FIX23] fast read from any position, falls back to the index)");
+		fbLog("CONF", "[FIX26] revolutions read from the index are always complete, [FIX27] the join allows for a slip at the end of a write");
+	}
+	const bool fbUseIndex = (m_firstTrackMode || (fbNormalIndex == 1) || (m_bridgeMode == FloppyBridge::BridgeMode::bmCompatible) || (m_bridgeMode == FloppyBridge::BridgeMode::bmStalling));
+	m_extractor.setAlwaysUseIndex(fbUseIndex);
 
 	{
 		// Scope it
@@ -533,11 +695,9 @@ void CommonBridgeTemplate::handleBackgroundDiskRead() {
 		bool revolutionExtracted = false;
 
 		// Grab full revolutions if possible.
-		ReadResponse r =  readData(m_pll, MFM_BUFFER_MAX_TRACK_LENGTH, trackData.mfmBuffer, m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].startBitPatterns,
+		ReadResponse r =  readData(m_pll, MFM_BUFFER_MAX_TRACK_LENGTH, m_readScratch, m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].startBitPatterns,
 			[this, &trackData, &flipSide, &revolutionExtracted, &trackRead](RotationExtractor::MFMSample* mfmData, const unsigned int dataLengthInBits) -> bool {
-				trackData.amountReadInBits = dataLengthInBits;
-
-				saveNextBuffer(m_actualCurrentCylinder, m_actualFloppySide);
+				publishRevolution(m_actualCurrentCylinder, m_actualFloppySide, dataLengthInBits);  // [PATCH]
 				revolutionExtracted = true;
 				trackRead++;
 
@@ -567,6 +727,7 @@ void CommonBridgeTemplate::handleBackgroundDiskRead() {
 				// Else read another revolution
 				return !m_queue.empty();
 			});
+		if (r != ReadResponse::rrOK) fbLog("RERR", "read error %d at cyl %d", (int)r, m_actualCurrentCylinder);
 		switch (r) {
 			case ReadResponse::rrNoDiskInDrive:
 				 m_diskInDrive = false;
@@ -591,10 +752,9 @@ void CommonBridgeTemplate::handleBackgroundDiskRead() {
 						trackData.amountReadInBits = 0;
 						trackData.ready = false;
 
-						m_pll.rePlayData(MFM_BUFFER_MAX_TRACK_LENGTH, trackData.mfmBuffer, m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].startBitPatterns,
+						m_pll.rePlayData(MFM_BUFFER_MAX_TRACK_LENGTH, m_readScratch, m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].startBitPatterns,
 							[this, &trackData, &flipSide, &revolutionExtracted](RotationExtractor::MFMSample* mfmData, const unsigned int dataLengthInBits) -> bool {
-								trackData.amountReadInBits = dataLengthInBits;
-								saveNextBuffer(m_actualCurrentCylinder, m_actualFloppySide);
+								publishRevolution(m_actualCurrentCylinder, m_actualFloppySide, dataLengthInBits);  // [PATCH]
 								return false;
 							});
 					}
@@ -623,16 +783,19 @@ void CommonBridgeTemplate::handleBackgroundDiskRead() {
 				if (m_firstTrackMode) m_extractor.newDisk(m_inHDMode);
 				bool trackWasRead = false;
 
+				// [FIX23] The previous read may have fallen back to the index for its own track only
+				m_extractor.setAlwaysUseIndex(fbUseIndex);
+
 				// and go for it
-				ReadResponse r = readData(m_pll, MFM_BUFFER_MAX_TRACK_LENGTH, trackData.mfmBuffer, m_mfmRead[m_actualCurrentCylinder][(int)flipSurface].startBitPatterns,
+				ReadResponse r = readData(m_pll, MFM_BUFFER_MAX_TRACK_LENGTH, m_readScratch, m_mfmRead[m_actualCurrentCylinder][(int)flipSurface].startBitPatterns,
 					[this, flipSurface, &trackData, &trackWasRead](RotationExtractor::MFMSample* mfmData, const unsigned int dataLengthInBits) -> bool {
-						trackData.amountReadInBits = dataLengthInBits;
-						saveNextBuffer(m_actualCurrentCylinder, flipSurface);
+						publishRevolution(m_actualCurrentCylinder, flipSurface, dataLengthInBits);  // [PATCH]
 						trackWasRead = true;
 						// We only want an initial one.
 						return false;
 
 					});
+				if (r != ReadResponse::rrOK) fbLog("RERR", "read error %d at cyl %d", (int)r, m_actualCurrentCylinder);
 				switch (r) {
 				case ReadResponse::rrNoDiskInDrive:
 					m_diskInDrive = false;
@@ -664,14 +827,12 @@ void CommonBridgeTemplate::handleBackgroundDiskRead() {
 
 						if (!m_mfmRead[m_actualCurrentCylinder][(int)flipSurface].next.ready) {
 							// Try for a re-play
-							trackData = m_mfmRead[m_actualCurrentCylinder][(int)flipSurface].next;
 							trackData.amountReadInBits = 0;
 							trackData.ready = false;
 
-							m_pll.rePlayData(MFM_BUFFER_MAX_TRACK_LENGTH, trackData.mfmBuffer, m_mfmRead[m_actualCurrentCylinder][(int)flipSurface].startBitPatterns,
+							m_pll.rePlayData(MFM_BUFFER_MAX_TRACK_LENGTH, m_readScratch, m_mfmRead[m_actualCurrentCylinder][(int)flipSurface].startBitPatterns,
 								[this, &trackData, &flipSurface](RotationExtractor::MFMSample* mfmData, const unsigned int dataLengthInBits) -> bool {
-									trackData.amountReadInBits = dataLengthInBits;
-									saveNextBuffer(m_actualCurrentCylinder, flipSurface);
+									publishRevolution(m_actualCurrentCylinder, flipSurface, dataLengthInBits);  // [PATCH]
 									return false;
 								});
 						}
@@ -720,6 +881,11 @@ int CommonBridgeTemplate::maxMFMBitPosition() {
 // This is called to switch to a different copy of the track so multiple revolutions can be read
 void CommonBridgeTemplate::mfmSwitchBuffer(bool side) {
 	if (m_directMode) return;
+	if (fbLogOn()) {
+		const MFMCaches& c = m_mfmRead[m_currentTrack][side ? 1 : 0];
+		fbLog("IDX", "cyl %d side %d  cur=%d/%d next=%d/%d last=%d/%d", m_currentTrack, side ? 1 : 0,
+			(int)c.current.ready, c.current.amountReadInBits, (int)c.next.ready, c.next.amountReadInBits, (int)c.last.ready, c.last.amountReadInBits);
+	}
 
 	switchDiskSide(side);
 	internalSwitchCylinder(m_currentTrack, m_floppySide);
@@ -728,21 +894,78 @@ void CommonBridgeTemplate::mfmSwitchBuffer(bool side) {
 // This is called to switch to a different copy of the track so multiple revolutions can be read
 void CommonBridgeTemplate::internalSwitchCylinder(const int cylinder, const DiskSurface side) {
 	std::lock_guard lock(m_switchBufferLock);
+	internalSwitchCylinderLocked(cylinder, side);
+}
 
+// [PATCH] Copy one cache buffer into another so that 'ready' only becomes true once the data is fully in place.
+// Important on ARM (Raspberry Pi) where stores can become visible to the other thread out of order.
+template<typename CacheT> static void safeCopyCache(CacheT& dest, const CacheT& src) {
+	dest.ready = false;
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	unsigned int bytes = (src.amountReadInBits > 0) ? (unsigned int)((src.amountReadInBits + 7) / 8) : 0;
+	if (bytes > MFM_BUFFER_MAX_TRACK_LENGTH) bytes = MFM_BUFFER_MAX_TRACK_LENGTH;
+	if (bytes) memcpy(dest.mfmBuffer, src.mfmBuffer, bytes * sizeof(RotationExtractor::MFMSample));
+	dest.amountReadInBits = src.amountReadInBits;
+	dest.supportsSmartSpeed = src.supportsSmartSpeed;
+	std::atomic_thread_fence(std::memory_order_release);
+	dest.ready = src.ready;
+}
+
+void CommonBridgeTemplate::internalSwitchCylinderLocked(const int cylinder, const DiskSurface side) {
+	MFMCaches& cache = m_mfmRead[cylinder][(int)side];
+
+	// [FIX11] (FLOPPYBRIDGE_STICKYREV) removed in release 2.1 - never tested.
 	// Is there a new one?
-	if (m_mfmRead[cylinder][(int)side].next.ready) {
+	if (cache.next.ready) {
 		// New one is ready.  If the current one is valid swap it to old
-		if (m_mfmRead[cylinder][(int)side].current.ready) {
-			m_mfmRead[cylinder][(int)side].last = m_mfmRead[cylinder][(int)side].current;
+		// [FIX21] ...but not our own copy of a write: the real read-back replaces it for good, no alternating between the two
+		if (cache.currentIsWritten) {
+			cache.currentIsWritten = false;
+			cache.last.ready = false;
+			// [FIX25] The copy and the real revolution differ in length and one sector lies on the index: serve one joined revolution first
+			static int fbWriteSeam = -1;
+			if (fbWriteSeam < 0) {
+				const char* e = getenv("FLOPPYBRIDGE_WRITESEAM");
+				fbWriteSeam = (e && e[0] == '0') ? 0 : 1;   // default ON; FLOPPYBRIDGE_WRITESEAM=0 = release 2.2 behaviour
+				fbLog("CONF", "[FIX25] seamless change from written copy to read-back (FLOPPYBRIDGE_WRITESEAM) = %s", fbWriteSeam ? "ON" : "off");
+			}
+			if ((fbWriteSeam == 1) && (cache.current.ready) && (cache.writtenTailBits > 0)) {
+				const int copyBits = cache.current.amountReadInBits;
+				const int joined = joinWrittenCopyToReal(cache.current.mfmBuffer, copyBits, cache.next.mfmBuffer, cache.next.amountReadInBits,
+					cache.writtenTailBits, (int)(MFM_BUFFER_MAX_TRACK_LENGTH * 8));
+				fbLog("SEAM", "[FIX25] cyl %d side %d copy %d bits -> real %d bits, joined revolution %d bits%s", cylinder, (int)side, copyBits,
+					cache.next.amountReadInBits, joined, joined ? "" : " (no joint found, plain change)");
+				if (joined) {
+					safeCopyCache(cache.last, cache.next);
+					cache.current.amountReadInBits = joined;
+					cache.next.amountReadInBits = 0;
+					cache.next.ready = false;
+					cache.currentIsJoined = true;
+				}
+			}
+		} else
+		if (cache.currentIsJoined) {
+			// [FIX25] Newer real data already here: the joined revolution must not come back
+			cache.currentIsJoined = false;
+			cache.last.ready = false;
+		} else
+		if (cache.current.ready) {
+			safeCopyCache(cache.last, cache.current);
 		}
 
 		// and replace it
-		m_mfmRead[cylinder][(int)side].current = m_mfmRead[cylinder][(int)side].next;
-		m_mfmRead[cylinder][(int)side].next.amountReadInBits = 0;
-		m_mfmRead[cylinder][(int)side].next.ready = false;
+		if (!cache.currentIsJoined) {   // [FIX25]
+			safeCopyCache(cache.current, cache.next);
+			cache.next.amountReadInBits = 0;
+			cache.next.ready = false;
+		}
 	} else // No new one? Do we have an old one we're cycling around?
-		if (m_mfmRead[cylinder][(int)side].last.ready) {
-			std::swap(m_mfmRead[cylinder][(int)side].current,m_mfmRead[cylinder][(int)side].last);
+		if (cache.last.ready) {
+			std::swap(cache.current, cache.last);
+			if (cache.currentIsJoined) {   // [FIX25] the real data takes over, the joined revolution is never served again
+				cache.currentIsJoined = false;
+				cache.last.ready = false;
+			}
 		}
 
 	if (m_writeCompletePending) {
@@ -806,11 +1029,12 @@ bool CommonBridgeTemplate::isMFMDataAvailable() {
 // The return value is the wrap point in bits (last byte is shifted to MSB) or in Direct mode, just the number of bits received
 // resyncRotation is ignored in direct mode
 int CommonBridgeTemplate::getMFMTrack(bool side, unsigned int track, bool resyncRotation, const int bufferSizeInBytes, void* output) {
+	fbLog("GTRK", "getMFMTrack cyl %u side %d direct=%d", track, side ? 1 : 0, (int)m_directMode);
 	if (m_directMode) {
 		threadLockControl(true);
 
 		// Goto the correct track
-		if ((m_actualCurrentCylinder != track) || (m_currentTrack != track)) {
+		if ((m_actualCurrentCylinder != track) || (m_currentTrack != track) || m_autocacheModifiedCurrentCylinder) {  // [FIX6]
 			if (!setCurrentCylinder(track)) {
 				threadLockControl(false);
 				return false;
@@ -823,7 +1047,7 @@ int CommonBridgeTemplate::getMFMTrack(bool side, unsigned int track, bool resync
 
 		// Do the write
 		DiskSurface _side = side ? DiskSurface::dsUpper : DiskSurface::dsLower;
-		if (m_actualFloppySide != _side) {
+		{  // [FIX6] always re-select: the flip-side read-ahead may have left the head on the other side
 			m_actualFloppySide = _side;
 			setActiveSurface(_side);
 		}
@@ -861,7 +1085,7 @@ int CommonBridgeTemplate::getMFMTrack(bool side, unsigned int track, bool resync
 	if (!m_mfmRead[m_currentTrack][(int)m_floppySide].current.ready) {
 		if (m_bridgeMode == FloppyBridge::BridgeMode::bmStalling) {
 			const unsigned int DelayBetweenChecksMS = 5;
-			const auto TimeToWait = std::chrono::milliseconds(450);
+			const auto TimeToWait = std::chrono::milliseconds(1200);  // [PATCH] was 450
 
 			// Try to wait
 			std::unique_lock<std::mutex> lck(m_readBufferAvailableLock);
@@ -886,12 +1110,97 @@ int CommonBridgeTemplate::getMFMTrack(bool side, unsigned int track, bool resync
 }
 
 // Read a single bit from the data stream.   this should call triggerReadWriteAtIndex where appropriate
+// [FIX2-LOG] Wrapper: serve the bit, then record whether real data was served
 bool CommonBridgeTemplate::getMFMBit(const int mfmPositionBits) {
+	const bool r = getMFMBitRaw(mfmPositionBits);
+	if (g_fbLog && (!m_directMode)) {
+		dbgTrackDataState();
+
+		// [FIX5-S2a] How fast does the emulator move through the track in real time?
+		// Counts how far the bit position advances (calls repeat the same position, so counting calls overstated it ~3x).
+		// A real disk delivers about 50,700 bits per 100 ms (DD, 300 rpm).
+		if (m_dbgLastPos >= 0) {
+			const int d = mfmPositionBits - m_dbgLastPos;
+			if ((d > 0) && (d < 4096)) m_dbgPendingBits += (unsigned int)d;
+			else if ((d < 0) && (mfmPositionBits < 4096)) m_dbgPendingBits += (unsigned int)mfmPositionBits;  // wrapped at the end of the track
+		}
+		m_dbgLastPos = mfmPositionBits;
+
+		m_dbgBitCalls++;
+		if ((m_dbgBitCalls & 255) == 0) {
+			const auto now = std::chrono::steady_clock::now();
+			long long us = (long long)std::chrono::duration_cast<std::chrono::microseconds>(now - m_dbgWinStart).count();
+			if ((us >= 100000) || (us < 0)) {
+				if (m_dbgWinTotal) {
+					char line[256];
+					int p = 0;
+					for (int i = 0; i < 20; i++) p += snprintf(line + p, sizeof(line) - p, "%u ", m_dbgBuckets[i] / 256);
+					fbLog("EMUR", "cyl %d side %d  %u bits/100ms (disk ~50700), %u calls  per 5ms bits x256: %s", m_currentTrack, (int)m_floppySide, m_dbgWinBits, m_dbgWinTotal, line);
+				}
+				for (int i = 0; i < 20; i++) m_dbgBuckets[i] = 0;
+				m_dbgWinTotal = 0;
+				m_dbgWinBits = 0;
+				m_dbgWinStart = now;
+				us = 0;
+			}
+			int b = (int)(us / 5000);
+			if (b > 19) b = 19;
+			m_dbgBuckets[b] += m_dbgPendingBits;
+			m_dbgWinBits += m_dbgPendingBits;
+			m_dbgPendingBits = 0;
+			m_dbgWinTotal += 256;
+		}
+	}
+	return r;
+}
+
+void CommonBridgeTemplate::dbgTrackDataState() {
+	// reason bits: 1=motor not ready, 2=spinning up, 4=no disk, 8=first-track mode, 16=track not cached yet
+	int reason = 0;
+	if (!m_motorIsReady) reason |= 1;
+	if (m_motorSpinningUp) reason |= 2;
+	if (!m_diskInDrive) reason |= 4;
+	if (m_firstTrackMode) reason |= 8;
+	if (!m_mfmRead[m_currentTrack][(int)m_floppySide].current.ready) reason |= 16;
+	if (m_bridgeMode == FloppyBridge::BridgeMode::bmStalling) reason &= ~(2 | 8);  // stalling ignores these
+	const int trk = (m_currentTrack * 2) + (int)m_floppySide;
+
+	if (reason) {
+		if ((!m_dbgNoData) || (trk != m_dbgNoDataTrack)) {
+			if (m_dbgNoData) fbLog("DATA", "cyl %d side %d  NO DATA ended by track change after %lld ms, %lu bit reads", m_dbgNoDataTrack / 2, m_dbgNoDataTrack & 1, fbMsSince(m_dbgNoDataStart), m_dbgNoDataCount);
+			m_dbgNoData = true;
+			m_dbgNoDataReason = reason;
+			m_dbgNoDataTrack = trk;
+			m_dbgNoDataCount = 0;
+			m_dbgNoDataStart = std::chrono::steady_clock::now();
+			fbLog("DATA", "cyl %d side %d  NO DATA start, reason=%d (mode %s, %lld ms since motor on, %lld ms since seek)", m_currentTrack, (int)m_floppySide, reason,
+				fbModeName(m_bridgeMode), fbMsSince(m_dbgMotorOnTime), fbMsSince(m_lastSeek));
+		}
+		else if (reason != m_dbgNoDataReason) {
+			fbLog("DATA", "cyl %d side %d  NO DATA reason now %d after %lld ms", m_currentTrack, (int)m_floppySide, reason, fbMsSince(m_dbgNoDataStart));
+			m_dbgNoDataReason = reason;
+		}
+		m_dbgNoDataCount++;
+	}
+	else if (m_dbgNoData) {
+		fbLog("DATA", "cyl %d side %d  data OK after %lld ms of NO DATA (%lu bit reads)", m_currentTrack, (int)m_floppySide, fbMsSince(m_dbgNoDataStart), m_dbgNoDataCount);
+		m_dbgNoData = false;
+	}
+}
+
+bool CommonBridgeTemplate::getMFMBitRaw(const int mfmPositionBits) {
 	if (m_directMode) return false;
 
 	if (m_bridgeMode != FloppyBridge::BridgeMode::bmStalling) {
 		if (!isReady()) return DRIVE_GARBAGE_VALUE;
 	} else {
+		// [FIX3] Stalling mode: if the motor is spinning up, stall until it's ready (max 1 s) rather than return garbage
+		if ((!m_motorIsReady) && (m_isMotorRunning) && (m_diskInDrive)) {
+			const auto waitStart = std::chrono::steady_clock::now();
+			for (int i = 0; (i < 250) && (!m_motorIsReady) && (m_isMotorRunning); i++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(4));
+			fbLog("STAL", "waited %lld ms for motor spin-up, ready=%d", fbMsSince(waitStart), (int)m_motorIsReady);
+		}
 		if (!m_motorIsReady) return DRIVE_GARBAGE_VALUE;
 		if (!m_diskInDrive) return DRIVE_GARBAGE_VALUE;
 		//if (!m_motorSpinningUp) return DRIVE_GARBAGE_VALUE;
@@ -899,6 +1208,7 @@ bool CommonBridgeTemplate::getMFMBit(const int mfmPositionBits) {
 	if (mfmPositionBits < 0) return false; // weird, but this shouldn't happen
 
 	if (m_mfmRead[m_currentTrack][(int)m_floppySide].current.ready) {
+		std::atomic_thread_fence(std::memory_order_acquire);  // [PATCH]
 		// This shouldn't happen
 		if (m_mfmRead[m_currentTrack][(int)m_floppySide].current.amountReadInBits < 1) return DRIVE_GARBAGE_VALUE;
 
@@ -926,9 +1236,9 @@ bool CommonBridgeTemplate::getMFMBit(const int mfmPositionBits) {
 	const auto DelayBetweenChecks = std::chrono::milliseconds(DelayBetweenChecksMS);
 
 	// Extra time if data was written.
-	const unsigned int dataWaitTime = (m_writePending || m_delayStreaming) ? 1500 : 450;
+	const unsigned int dataWaitTime = (m_writePending || m_delayStreaming) ? 2000 : 1200;  // [PATCH] was 1500 : 450
 
-	for (unsigned int a = 0; a < 450 / DelayBetweenChecksMS; a++) {
+	for (unsigned int a = 0; a < dataWaitTime / DelayBetweenChecksMS; a++) {  // [PATCH] was hard-coded 450
 		// Causes a delay of 5ms or until a buffer is made live
 		{
 			std::unique_lock<std::mutex> lck(m_readBufferAvailableLock);
@@ -937,6 +1247,7 @@ bool CommonBridgeTemplate::getMFMBit(const int mfmPositionBits) {
 
 		// No full buffer ready yet.
 		if (m_mfmRead[m_currentTrack][(int)m_floppySide].current.ready) {
+			std::atomic_thread_fence(std::memory_order_acquire);  // [PATCH]
 			if (m_mfmRead[m_currentTrack][(int)m_floppySide].current.amountReadInBits < 1) return 0;
 			const int modPositionBit = mfmPositionBits % m_mfmRead[m_currentTrack][(int)m_floppySide].current.amountReadInBits;
 			// Internally manage loops until the data is ready
@@ -948,6 +1259,7 @@ bool CommonBridgeTemplate::getMFMBit(const int mfmPositionBits) {
 	}
 
 	// If we get here, we give up and return nothing. So we behave like no data
+	fbLog("STAL", "cyl %d side %d  stalling wait TIMED OUT after %u ms", m_currentTrack, (int)m_floppySide, dataWaitTime);
 	return 0;
 }
 
@@ -973,6 +1285,7 @@ void CommonBridgeTemplate::handleBackgroundCaching() {
 		if (m_motorIsReady || m_motorSpinningUp) return;
 		if (m_autoCacheMotorStatus) {
 			m_autoCacheMotorStatus = false;
+			m_hwMotorSpinning = false;  // [FIX3]
 			setMotorStatus(false);
 		}
 		return;
@@ -991,6 +1304,7 @@ void CommonBridgeTemplate::handleBackgroundCaching() {
 		// Turn off the motor if its not needed and we started it
 		if (m_autoCacheMotorStatus) {
 			m_autoCacheMotorStatus = false;
+			m_hwMotorSpinning = false;  // [FIX3]
 			setMotorStatus(false);
 		}
 		return;
@@ -1026,11 +1340,9 @@ void CommonBridgeTemplate::handleBackgroundCaching() {
 		bool revolutionExtracted = false;
 
 		// Grab full revolutions if possible.
-		ReadResponse r = readData(m_pll, MFM_BUFFER_MAX_TRACK_LENGTH, trackData.mfmBuffer, m_mfmRead[nextCylinder][(int)nextSurface].startBitPatterns,
+		ReadResponse r = readData(m_pll, MFM_BUFFER_MAX_TRACK_LENGTH, m_readScratch, m_mfmRead[nextCylinder][(int)nextSurface].startBitPatterns,
 			[this, &revolutionExtracted , &trackData, nextCylinder, nextSurface](RotationExtractor::MFMSample* mfmData, const unsigned int dataLengthInBits) -> bool {
-				trackData.amountReadInBits = dataLengthInBits;
-
-				saveNextBuffer(nextCylinder, nextSurface);
+				publishRevolution(nextCylinder, nextSurface, dataLengthInBits);  // [PATCH]
 				revolutionExtracted = true;
 
 				// Stop
@@ -1040,11 +1352,9 @@ void CommonBridgeTemplate::handleBackgroundCaching() {
 
 		// Re-play the data with jitter
 		if (revolutionExtracted) {
-			m_pll.rePlayData(MFM_BUFFER_MAX_TRACK_LENGTH, trackData.mfmBuffer, m_mfmRead[nextCylinder][(int)nextSurface].startBitPatterns,
+			m_pll.rePlayData(MFM_BUFFER_MAX_TRACK_LENGTH, m_readScratch, m_mfmRead[nextCylinder][(int)nextSurface].startBitPatterns,
 				[this, &trackData, nextCylinder, nextSurface](RotationExtractor::MFMSample* mfmData, const unsigned int dataLengthInBits) -> bool {
-					trackData.amountReadInBits = dataLengthInBits;
-
-					saveNextBuffer(nextCylinder, nextSurface);
+					publishRevolution(nextCylinder, nextSurface, dataLengthInBits);  // [PATCH]
 
 					// Stop
 					return false;
@@ -1052,6 +1362,7 @@ void CommonBridgeTemplate::handleBackgroundCaching() {
 				});
 		}
 
+		if (r != ReadResponse::rrOK) fbLog("RERR", "read error %d at cyl %d", (int)r, m_actualCurrentCylinder);
 		switch (r) {
 		case ReadResponse::rrNoDiskInDrive:
 			m_diskInDrive = false;
@@ -1101,11 +1412,13 @@ void CommonBridgeTemplate::internalSetMotorStatus(bool enabled) {
 			else {
 				// Turn off the motor
 				m_autoCacheMotorStatus = false;
+				m_hwMotorSpinning = false;  // [FIX3]
 				setMotorStatus(false);
 			}
 		}
 	} 
 	else {
+		if (!enabled) m_hwMotorSpinning = false;  // [FIX3]
 		setMotorStatus(enabled);
 		m_autoCacheMotorStatus = false;
 	}
@@ -1132,14 +1445,18 @@ void CommonBridgeTemplate::processCommand(const QueueInfo& info) {
 	// See what command is being ran
 	switch (info.command) {
 	case QueueCommand::qcResetDrive:
+		m_hwMotorSpinning = false;  // [FIX3]
+		fbLog("RST", "hw reset");
 		// Delete all future writes
 		{
 			std::lock_guard lock(m_pendingWriteLock);
 			m_pendingTrackWrites.clear();
+			fbHwWritesInFlight = 0;   // [FIX20b]
 		}
 		m_writePending = false;
 		m_writeComplete = true;
 		m_autoCacheMotorStatus = false;
+		m_hwMotorSpinning = false;  // [FIX3]
 		setMotorStatus(false);
 		internalSetMotorStatus(false);
 		m_autoCacheMotorStatus = false;
@@ -1169,6 +1486,7 @@ void CommonBridgeTemplate::processCommand(const QueueInfo& info) {
 		break;
 
 	case QueueCommand::qcMotorOn:
+		fbLog("HWMO", "hw motor ON (spin-up wait %d ms)", (int)getDriveSpinupTime());
 		m_motorTurnOffEnabled = false;
 		internalSetMotorStatus(true);
 		m_firstTrackMode = false;
@@ -1196,11 +1514,32 @@ void CommonBridgeTemplate::processCommand(const QueueInfo& info) {
 				setActiveSurface(m_actualFloppySide);
 			}
 		}		
-		setCurrentCylinder(info.option.i >> 1);
+		{
+			const auto seekStart = std::chrono::steady_clock::now();
+			const int fromCyl = m_actualCurrentCylinder;
+			const bool ok = setCurrentCylinder(info.option.i >> 1);
+			fbLog("HEAD", "hw seek %d -> %d side %d took %lld us%s", fromCyl, info.option.i >> 1, info.option.i & 1, fbUsSince(seekStart), ok ? "" : "  FAILED");
+		}
 		m_actualCurrentCylinder = info.option.i >> 1;
 		m_autocacheModifiedCurrentCylinder = false;
 		m_lastWroteTo = -1;
 		m_readLoops = 0;
+		break;
+
+	case QueueCommand::qcMotorCancelOff:
+		// [FIX3] Emulator switched the motor back on before the delayed hardware motor-off happened.
+		m_motorTurnOffEnabled = false;
+		if (!m_hwMotorSpinning) {
+			// Lost the race: the motor was switched off meanwhile, so do a normal spin-up
+			fbLog("HWMO", "cancel-off too late, hw motor was already off -> normal spin-up");
+			m_motorIsReady = false;
+			internalSetMotorStatus(true);
+			m_firstTrackMode = false;
+			m_motorSpinningUp = true;
+			m_motorSpinningUpStart = std::chrono::steady_clock::now();
+			m_readLoops = 0;
+		}
+		else fbLog("HWMO", "pending motor-off cancelled, motor kept spinning");
 		break;
 
 	case QueueCommand::qcMotorOffDelay:
@@ -1209,6 +1548,8 @@ void CommonBridgeTemplate::processCommand(const QueueInfo& info) {
 		break;
 
 	case QueueCommand::qcMotorOff:
+		m_hwMotorSpinning = false;  // [FIX3]
+		fbLog("HWMO", "hw motor OFF");
 		m_motorTurnOffEnabled = false;
 		internalSetMotorStatus(false);
 		m_motorSpinningUp = false;
@@ -1249,18 +1590,93 @@ void CommonBridgeTemplate::processCommand(const QueueInfo& info) {
 		}
 		// Is there data to write?
 		if (track.floppyBufferSizeBits) {
-			if (m_actualCurrentCylinder != track.trackNumber) {
+			// [FIX6] Always re-select the head and restore the cylinder before writing. The flip-side read-ahead
+			// (Normal/Turbo) and auto-cache move the hardware head/cylinder without updating m_actual*, so the old
+			// "only if changed" test could write the track onto the other side (or another cylinder).
+			if ((m_actualCurrentCylinder != track.trackNumber) || m_autocacheModifiedCurrentCylinder) {
 				m_actualCurrentCylinder = track.trackNumber;
 				setCurrentCylinder(track.trackNumber);
+				m_autocacheModifiedCurrentCylinder = false;
 			}
-			if (m_actualFloppySide != track.side) {
-				m_actualFloppySide = track.side;
-				setActiveSurface(track.side);
-			}
+			m_actualFloppySide = track.side;
+			setActiveSurface(track.side);
+			fbLog("WRIT", "hw write cyl %d side %d bits %u fromIndex=%d", track.trackNumber, (int)track.side, track.floppyBufferSizeBits, track.writeFromIndex ? 1 : 0);  // [FIX6] [FIX7-LOG]
 			// This isn't great.  IF this fails it might be hard for WinUAE to know.
-			writeData(track.mfmBuffer, track.floppyBufferSizeBits, track.writeFromIndex, m_actualCurrentCylinder >= WRITE_PRECOMP_START);				
+			// [FIX18] remember the emulator's view of this track (its bit positions) before the write wipes it
+			static int fbWriteCache = -1;
+			if (fbWriteCache < 0) {
+				const char* e = getenv("FLOPPYBRIDGE_WRITECACHE");
+				fbWriteCache = (e && e[0] == '0') ? 0 : 1;   // [2.1] default ON; FLOPPYBRIDGE_WRITECACHE=0 = original behaviour
+				fbLog("CONF", "[FIX18] serve written data at once, no read-back wait (FLOPPYBRIDGE_WRITECACHE) = %s", fbWriteCache ? "ON" : "off");
+			}
+			static MFMCache fbWc;
+			bool fbWcValid = false;
+			// [FIX21] Only when the write starts at the index: then the served copy, a repeated write and the real read-back all have the
+			// same layout. Otherwise the physical position of the write is unknown and the later swap spliced two layouts into one read.
+			if ((fbWriteCache == 1) && (track.writeFromIndex)) {
+				const MFMCaches& oc = m_mfmRead[track.trackNumber][(int)track.side];
+				const MFMCache* base = oc.current.ready ? &oc.current : (oc.last.ready ? &oc.last : nullptr);
+				int revBits = base ? base->amountReadInBits : 0;
+				if ((revBits < 90000) || (revBits > (int)(MFM_BUFFER_MAX_TRACK_LENGTH * 8))) { revBits = m_inHDMode ? 202800 : 101400; base = nullptr; }
+				const int revBytes = (revBits + 7) / 8;
+				for (int i = 0; i < revBytes; i++) {
+					if (base) fbWc.mfmBuffer[i] = base->mfmBuffer[i]; else { fbWc.mfmBuffer[i].mfmData = 0xAA;
+#ifdef HIGH_RESOLUTION_MODE
+						for (int b = 0; b < 8; b++) fbWc.mfmBuffer[i].speed[b] = 100;
+#else
+						fbWc.mfmBuffer[i].speed = 100;
+#endif
+					}
+				}
+				// overlay the written bits at the emulator's position (0 = index); the end of an over-long write overwrites its own start
+				int pos = track.writeFromIndex ? 0 : (track.startMfmPosition % revBits);
+				for (unsigned int j = 0; j < track.floppyBufferSizeBits; j++) {
+					const int bit = (track.mfmBuffer[j >> 3] >> (7 - (j & 7))) & 1;
+					unsigned char& d = fbWc.mfmBuffer[pos >> 3].mfmData;
+					const unsigned char m = (unsigned char)(0x80 >> (pos & 7));
+					if (bit) d |= m; else d &= ~m;
+#ifdef HIGH_RESOLUTION_MODE
+					fbWc.mfmBuffer[pos >> 3].speed[pos & 7] = 100;
+#else
+					fbWc.mfmBuffer[pos >> 3].speed = 100;
+#endif
+					if (++pos >= revBits) pos = 0;
+				}
+				fbWc.amountReadInBits = revBits;
+				fbWc.supportsSmartSpeed = false;
+				fbWc.ready = true;
+				fbWcValid = true;
+			}
+			if (!writeData(track.mfmBuffer, track.floppyBufferSizeBits, track.writeFromIndex, m_actualCurrentCylinder >= WRITE_PRECOMP_START)) {
+				// [FIX21] Nothing (reliable) reached the disk, e.g. it is write protected: do not serve the data as if it had, read the disk back
+				fbWcValid = false;
+				fbLog("WRIT", "  [FIX21] hw write FAILED (write protected or drive error), track will be read back");
+			}
+			// [FIX21] What is still waiting? WinUAE commits every track twice; an identical repeat is harmless, but newer data is not:
+			// then the emulator must not be told "write complete" for it, nor be given this older version of the same track.
+			bool fbNewerWrite = false, fbNewerSameTrack = false;
+			{
+				std::lock_guard lock(m_pendingWriteLock);
+				for (const TrackToWrite& w : m_pendingTrackWrites) {
+					const bool sameTrack = (w.trackNumber == track.trackNumber) && (w.side == track.side);
+					if (sameTrack && (w.floppyBufferSizeBits == track.floppyBufferSizeBits) && (memcmp(w.mfmBuffer, track.mfmBuffer, (track.floppyBufferSizeBits + 7) / 8) == 0)) continue;
+					fbNewerWrite = true;
+					if (sameTrack) fbNewerSameTrack = true;
+				}
+			}
+			// [FIX21] Repeat of what the emulator is already being served? Then leave it alone, it may be reading it right now
+			bool fbAlreadyServed = false;
+			if (fbWcValid) {
+				std::lock_guard lock(m_switchBufferLock);
+				const MFMCache& cur = m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].current;
+				if ((cur.ready) && (cur.amountReadInBits == fbWc.amountReadInBits)) {
+					fbAlreadyServed = true;
+					for (int i = 0; i < (fbWc.amountReadInBits + 7) / 8; i++)
+						if (cur.mfmBuffer[i].mfmData != fbWc.mfmBuffer[i].mfmData) { fbAlreadyServed = false; break; }
+				}
+			}
 			// Wipe the copies of the previous version of this
-			m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].current.ready = false;
+			if (!fbAlreadyServed) m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].current.ready = false;
 			m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].last.ready = false;
 			m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].next.ready = false;
 			m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].current.supportsSmartSpeed = false;
@@ -1268,9 +1684,33 @@ void CommonBridgeTemplate::processCommand(const QueueInfo& info) {
 			m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].next.supportsSmartSpeed = false;
 			m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide].startBitPatterns.valid = false;
 			m_delayStreaming = false;
+			if (fbWcValid) {
+				// [FIX18] the emulator gets exactly what was written, immediately; the real read-back replaces it at a later index
+				if ((!fbAlreadyServed) && (!fbNewerSameTrack)) {
+					std::lock_guard lock(m_switchBufferLock);
+					MFMCaches& served = m_mfmRead[m_actualCurrentCylinder][(int)m_actualFloppySide];
+					safeCopyCache(served.current, fbWc);
+					served.currentIsWritten = true;   // [FIX21]
+					served.currentIsJoined = false;   // [FIX25]
+					served.writtenTailBits = std::max(0, (int)track.floppyBufferSizeBits - fbWc.amountReadInBits);   // [FIX25]
+				}
+				m_lastWroteTo = (m_actualCurrentCylinder * 2) + ((int)m_actualFloppySide);
+				if (!fbNewerWrite) {
+					m_writePending = false;
+					std::lock_guard write_lock(m_writeLockCompleteFlag);
+					m_writeCompletePending = false;
+					m_writeComplete = true;
+				}
+				fbLog("WRIT", "  [FIX18] write done, written data served at once (%d bits/rev, start 0)%s%s", fbWc.amountReadInBits,
+					fbAlreadyServed ? " [FIX21] repeat, copy kept" : "", fbNewerWrite ? " [FIX21] newer write waiting, completion held back" : "");
+			} else {
 			// Delay the completion until we've read a track back
-			m_writeCompletePending = true;
-			m_writePending = false;
+			if (!fbNewerWrite) {   // [FIX21]
+				m_writeCompletePending = true;
+				m_writePending = false;
+			}
+			}
+			fbHwWritesInFlight--;   // [FIX20b]
 		}
 
 		break;
@@ -1366,6 +1806,7 @@ bool CommonBridgeTemplate::initialise() {
 
 	// Setup
 	if (openInterface(m_lastError)) {
+		m_hwMotorSpinning = false;  // [FIX3]
 		setMotorStatus(false);
 		internalSetMotorStatus(false);
 		m_autoCacheMotorStatus = false;
@@ -1412,10 +1853,12 @@ const char* CommonBridgeTemplate::getLastErrorMessage() {
 
 // Reset the drive.  This should reset it to the state it would be at power up
 bool CommonBridgeTemplate::resetDrive(int trackNumber) {
+	fbLog("RST", "resetDrive(%d) mode=%s", trackNumber, fbModeName(m_bridgeMode));
 	// Delete all future writes
 	{
 		std::lock_guard lock(m_pendingWriteLock);
 		m_pendingTrackWrites.clear();
+		fbHwWritesInFlight = 0;   // [FIX20b]
 	} 
 
 	// Reset flag
@@ -1438,7 +1881,33 @@ void CommonBridgeTemplate::setMotorStatus(bool side, bool turnOn) {
 	switchDiskSide(side);
 
 	if (m_isMotorRunning == turnOn) return;
+	fbLog("MOTR", "emulator motor %s (side %d)", turnOn ? "ON" : "OFF", side ? 1 : 0);
+	if (turnOn) m_dbgMotorOnTime = std::chrono::steady_clock::now();
 	m_isMotorRunning = turnOn;
+
+	// [FIX3] Motor switched OFF and straight back ON (Flood's loader does this between loads, often within 0-60 ms).
+	// The physical motor never stopped (hardware turn-off is delayed by the spin-up time), so it's still at speed.
+	// The original code forced a full 500 ms "spin-up" here, during which every mode served garbage instead of
+	// the (already cached) track data -> the loader read junk and crashed.
+	if ((turnOn) && (m_hwMotorSpinning) && (m_diskInDrive)) {
+		{
+			std::lock_guard lock(m_queueProtect);
+			if (!m_queue.empty()) {
+				switch (m_queue.back().command) {
+				case QueueCommand::qcMotorOff:
+				case QueueCommand::qcMotorOffDelay:
+					m_queue.back().command = QueueCommand::qcNOP;
+					break;
+				default: break;
+				}
+			}
+		}
+		m_motorSpinningUp = false;
+		m_motorIsReady = true;
+		queueCommand(QueueCommand::qcMotorCancelOff, false, false);
+		fbLog("MOTR", "[FIX3] motor still spinning -> ready immediately, no spin-up");
+		return;
+	}
 
 	m_motorIsReady = false;
 	m_motorSpinningUp = false;
@@ -1467,6 +1936,7 @@ void CommonBridgeTemplate::setMotorStatus(bool side, bool turnOn) {
 
 // Handle the drive stepping to track -1 - this is used to 'no-click' detect the disk
 void CommonBridgeTemplate::handleNoClickStep(bool side) {
+	fbLog("NOCL", "no-click step (side %d)", side ? 1 : 0);
 	switchDiskSide(side);
 
 	queueCommand(QueueCommand::qcNoClickSeek);
@@ -1475,6 +1945,8 @@ void CommonBridgeTemplate::handleNoClickStep(bool side) {
 
 // Seek to a specific track
 void CommonBridgeTemplate::gotoCylinder(int trackNumber, bool side) {
+	if (m_currentTrack != trackNumber) fbLog("SEEK", "cyl %d -> %d side %d  cached=%d", m_currentTrack, trackNumber, side ? 1 : 0,
+		(trackNumber >= 0 && trackNumber < MAX_CYLINDER_BRIDGE) ? (int)m_mfmRead[trackNumber][side ? 1 : 0].current.ready : -1);
 	if (m_currentTrack == trackNumber) {
 		switchDiskSide(side);
 		return;
@@ -1554,7 +2026,7 @@ bool CommonBridgeTemplate::writeMFMTrackToBuffer(bool side, unsigned int track, 
 		threadLockControl(true);
 
 		// Goto the correct track
-		if ((m_actualCurrentCylinder != track) || (m_currentTrack != track)) {
+		if ((m_actualCurrentCylinder != track) || (m_currentTrack != track) || m_autocacheModifiedCurrentCylinder) {  // [FIX6]
 			if (!setCurrentCylinder(track)) {
 				threadLockControl(false);
 				return false;
@@ -1567,7 +2039,7 @@ bool CommonBridgeTemplate::writeMFMTrackToBuffer(bool side, unsigned int track, 
 
 		// Do the write
 		DiskSurface _side = side ? DiskSurface::dsUpper : DiskSurface::dsLower;
-		if (m_actualFloppySide != _side) {
+		{  // [FIX6] always re-select: the flip-side read-ahead may have left the head on the other side
 			m_actualFloppySide = _side;
 			setActiveSurface(_side);
 		}
@@ -1648,7 +2120,47 @@ bool CommonBridgeTemplate::isReadyToWrite() {
 
 // Requests that any data received via writeShortToBuffer be saved to disk. The side and track should match against what you have been collected
 // and the buffer should be reset upon completion.  You should return the new track length (maxMFMBitPosition) with optional padding if needed
+// [FIX20] set when the emulator has been told a write finished; a later identical commit is then a real (re)write, not a duplicate
+static std::atomic<bool> fbCompleteReportedSinceCommit{ true };
+
 unsigned int CommonBridgeTemplate::commitWriteBuffer(bool side, unsigned int track) {
+	// [DIAG] FNV-1a hash of the buffer, to tell repeated commits of the same data from new DMA writes
+	unsigned int fbHash = 2166136261u;
+	for (unsigned int i = 0; i < (m_currentWriteTrack.floppyBufferSizeBits >> 3); i++) { fbHash ^= m_currentWriteTrack.mfmBuffer[i]; fbHash *= 16777619u; }
+	fbLog("WRIT", "commitWriteBuffer cyl %u side %d bits %u hash %08x startpos %d", track, side ? 1 : 0, m_currentWriteTrack.floppyBufferSizeBits, fbHash, m_currentWriteStartMfmPosition);
+
+	// [FIX20] Opt-in (FLOPPYBRIDGE_DEDUPE=1): WinUAE (disk.cpp, DSKLEN "turbo" path, canTurboWrite()=true) commits the whole buffer
+	// when the write DMA starts, then its normal DMA path collects the same words and commits them again when the DMA ends
+	// (~1 track time later). Every track was physically written twice (bugs/009: same hash, startpos = end of the first DMA).
+	// A real Amiga writes once. Skip an identical re-commit of the same track; WinUAE still gets its "write complete".
+	static int fbDedupe = -1;
+	static int fbLastCommitTrack = -1, fbLastCommitSide = -1;
+	static unsigned int fbLastCommitBits = 0, fbLastCommitHash = 0;
+	static std::chrono::steady_clock::time_point fbLastCommitTime;
+	if (fbDedupe < 0) {
+		const char* e = getenv("FLOPPYBRIDGE_DEDUPE");
+		fbDedupe = (e && e[0] == '1') ? 1 : 0;
+		fbLog("CONF", "[FIX20] skip identical re-commit of the same track (FLOPPYBRIDGE_DEDUPE) = %s", fbDedupe ? "ON" : "off");
+	}
+	if ((fbDedupe == 1) && (m_currentWriteTrack.floppyBufferSizeBits) && (m_currentWriteTrack.trackNumber == track) &&
+		(m_currentWriteTrack.side == (side ? DiskSurface::dsUpper : DiskSurface::dsLower)) &&
+		(fbLastCommitTrack == (int)track) && (fbLastCommitSide == (side ? 1 : 0)) && (fbLastCommitBits == m_currentWriteTrack.floppyBufferSizeBits) &&
+		(fbLastCommitHash == fbHash) && (!fbCompleteReportedSinceCommit) && (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fbLastCommitTime).count() < 2000)) {
+		fbLastCommitTrack = -1;   // only one duplicate per write
+		bool stillBusy;
+		{
+			std::lock_guard lock(m_pendingWriteLock);
+			stillBusy = (fbHwWritesInFlight > 0) || (!m_pendingTrackWrites.empty()) || m_writeCompletePending;   // [FIX20b]
+		}
+		if (!stillBusy) {
+			// the first write is finished and its completion may already have been consumed: report it again for this DMA
+			std::lock_guard write_lock(m_writeLockCompleteFlag);
+			m_writeComplete = true;
+		}
+		fbLog("WRIT", "  [FIX20] identical re-commit skipped (first write %s)", stillBusy ? "still in progress" : "already done");
+		resetWriteBuffer();
+		return maxMFMBitPosition();
+	}
 	gotoCylinder(track, side);
 
 	// Prevent background reading while we're busy
@@ -1660,6 +2172,48 @@ unsigned int CommonBridgeTemplate::commitWriteBuffer(bool side, unsigned int tra
 	if ((m_currentWriteTrack.floppyBufferSizeBits) && (m_currentWriteTrack.trackNumber == track) && (m_currentWriteTrack.side == (side ? DiskSurface::dsUpper : DiskSurface::dsLower))) {
 		// Roughly accurate	
 		m_currentWriteTrack.writeFromIndex = (m_currentWriteStartMfmPosition <= 30) || (m_currentWriteStartMfmPosition >= maxMFMBitPosition() - 30);
+		// [FIX7] In Normal/Turbo the emulated index is not aligned with the physical one, so "DMA started near the index" is
+		// almost never true and a full-track write lands at a random place. Custom formatters (e.g. Cannon Fodder: a 112k-bit
+		// write followed by a 98k-bit write) then leave a broken track. A full-track write is always safe from the index
+		// (that is what Compatible does), at the cost of waiting up to one revolution.
+		// [FIX14] FLOPPYBRIDGE_WRITEINDEX=0 turns FIX7 off (diagnostics: X-Copy/Workbench format verify in Normal)
+		// [FIX15] FLOPPYBRIDGE_WRITEINDEX=2 = "smart" FIX7: only oversized custom-formatter writes (>= 105% of a nominal track,
+		// e.g. Cannon Fodder 111984 bits, Lemmings 2 save 109040 bits) and a follow-up write on the same track within 2.5 s
+		// (Cannon Fodder's second 98624-bit write) wait for the index. Normal-length writes (X-Copy 103760, trackdisk) start
+		// immediately like the original code, so a format verify is not starved of data.
+		static int fbWriteIndex = -1;
+		if (fbWriteIndex < 0) {
+			const char* e = getenv("FLOPPYBRIDGE_WRITEINDEX");
+			const char* wc = getenv("FLOPPYBRIDGE_WRITECACHE");
+			// [FIX21] default 3 = every full-track write in every mode starts at the index. The written data is served at once (FIX18),
+			// so the wait no longer starves a verify. Without FIX18 the default stays 2 (FIX15). 1 = old FIX7, 0 = off
+			fbWriteIndex = (e && (e[0] >= '0') && (e[0] <= '3')) ? (e[0] - '0') : ((wc && wc[0] == '0') ? 2 : 3);
+			fbLog("CONF", "[FIX14/15/21] full-track writes from index (FLOPPYBRIDGE_WRITEINDEX) = %s", fbWriteIndex == 0 ? "OFF" : fbWriteIndex == 1 ? "ON (FIX7)" : fbWriteIndex == 2 ? "SMART (FIX15)" : "ALL (FIX21)");
+		}
+		static int fbLastIdxCyl = -1, fbLastIdxSide = -1;
+		static std::chrono::steady_clock::time_point fbLastIdxTime;
+		const bool fbFix7Mode = (m_bridgeMode != FloppyBridge::BridgeMode::bmCompatible) && (m_bridgeMode != FloppyBridge::BridgeMode::bmStalling);
+		if (fbWriteIndex == 1 && fbFix7Mode &&
+			(m_currentWriteTrack.floppyBufferSizeBits >= (maxMFMBitPosition() * 9) / 10)) m_currentWriteTrack.writeFromIndex = true;
+		if (fbWriteIndex == 3) {
+			const unsigned int nominal = (getDriveTypeID() == DriveTypeID::dti35HD) ? 200000 : 100000;
+			if (m_currentWriteTrack.floppyBufferSizeBits >= (nominal * 9) / 10) m_currentWriteTrack.writeFromIndex = true;
+		}
+		if (fbWriteIndex == 2 && fbFix7Mode) {
+			const unsigned int nominal = (getDriveTypeID() == DriveTypeID::dti35HD) ? 200000 : 100000;
+			const bool oversized = m_currentWriteTrack.floppyBufferSizeBits >= (nominal * 105) / 100;
+			const bool followUp = (fbLastIdxCyl == (int)track) && (fbLastIdxSide == (side ? 1 : 0)) &&
+				(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fbLastIdxTime).count() < 2500) &&
+				(m_currentWriteTrack.floppyBufferSizeBits >= (nominal * 9) / 10);
+			if (oversized || followUp) {
+				m_currentWriteTrack.writeFromIndex = true;
+				fbLastIdxCyl = (int)track; fbLastIdxSide = side ? 1 : 0; fbLastIdxTime = std::chrono::steady_clock::now();
+			}
+			fbLog("WRIT", "  [FIX15] oversized=%d followUp=%d", oversized ? 1 : 0, followUp ? 1 : 0);
+		}
+		fbLog("WRIT", "  start pos %d of %d bits -> fromIndex=%d", m_currentWriteStartMfmPosition, (int)maxMFMBitPosition(), m_currentWriteTrack.writeFromIndex ? 1 : 0);  // [FIX7-LOG]
+
+		// [FIX16] (FLOPPYBRIDGE_SPLICEFIX) removed in release 2.1 - did not help (bugs/006).
 
 		// Add a small amount of data to the end
 		if (m_currentWriteTrack.floppyBufferSizeBits < (MFM_BUFFER_MAX_TRACK_LENGTH * 8) - 16) {
@@ -1670,7 +2224,11 @@ unsigned int CommonBridgeTemplate::commitWriteBuffer(bool side, unsigned int tra
 
 		{
 			std::lock_guard lock(m_pendingWriteLock);
+			m_currentWriteTrack.startMfmPosition = m_currentWriteStartMfmPosition;  // [FIX18]
+			fbHwWritesInFlight++;   // [FIX20b]
 			m_pendingTrackWrites.push_back(m_currentWriteTrack);
+			fbLastCommitTrack = (int)track; fbLastCommitSide = side ? 1 : 0;  // [FIX20]
+			fbLastCommitBits = m_currentWriteTrack.floppyBufferSizeBits - 8; fbLastCommitHash = fbHash; fbLastCommitTime = std::chrono::steady_clock::now(); fbCompleteReportedSinceCommit = false;
 			m_writePending = true;
 			queueCommand(QueueCommand::writeMFMData);
 			{
@@ -1702,6 +2260,7 @@ bool CommonBridgeTemplate::isWriteComplete() {
 
 	bool ret = m_writeComplete;
 	m_writeComplete = false;
+	if (ret) { fbCompleteReportedSinceCommit = true; fbLog("WRIT", "  write complete reported to emulator"); }  // [DIAG] [FIX20]
 	
 	return ret;
 }

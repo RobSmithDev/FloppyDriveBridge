@@ -37,6 +37,7 @@
 #include <deque>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
 #include "floppybridge_abstract.h"
 #include "RotationExtractor.h"
 #include "floppybridge_common.h"
@@ -62,7 +63,7 @@
 class CommonBridgeTemplate : public FloppyDiskBridge {
 protected:
 	// Type of queue message
-	enum class QueueCommand { qcTerminate, qcMotorOn, qcMotorOff, qcMotorOffDelay, writeMFMData, qcGotoToTrack, qcSelectDiskSide, qcResetDrive, qcNoClickSeek, qcDirectLock, qcNOP};
+	enum class QueueCommand { qcTerminate, qcMotorOn, qcMotorOff, qcMotorOffDelay, writeMFMData, qcGotoToTrack, qcSelectDiskSide, qcResetDrive, qcNoClickSeek, qcDirectLock, qcNOP, qcMotorCancelOff /* [FIX3] */};
 
 	// Represent which side of the disk we're looking at.  
 	enum class DiskSurface {
@@ -90,6 +91,7 @@ private:
 			int i;
 			bool b;
 		} option;
+		std::chrono::time_point<std::chrono::steady_clock> queuedAt{};  // [FIX5-S2a] for the QLAT log line
 	};
 
 	// Track data to write
@@ -108,6 +110,8 @@ private:
 
 		// Should we start writing from the INDEX pulse?
 		bool writeFromIndex;
+		// [FIX18] emulator MFM position where the write DMA started
+		int startMfmPosition;
 	};
 
 	// Protect the above vector in the multi-threaded environment
@@ -192,10 +196,45 @@ private:
 		MFMCache next;
 		// For tracking what the index looks like
 		RotationExtractor::IndexSequenceMarker startBitPatterns;
+		// [FIX21] 'current' is our copy of a write, not a revolution read from the disk
+		bool currentIsWritten = false;
+		// [FIX25] How many bits of that write ran past the index (over its own start)
+		int writtenTailBits = 0;
+		// [FIX25] 'current' is the joined revolution between the copy and the real data. It is served once, then 'last' (the real data) takes over
+		bool currentIsJoined = false;
 	};
 
 	// Cache of entire disk (or what we have so far)
 	MFMCaches m_mfmRead[MAX_CYLINDER_BRIDGE][2];
+
+	// [PATCH] Private work buffer the reader thread extracts revolutions into.
+	// The shared 'next' buffer is only ever written under m_switchBufferLock while NOT flagged ready,
+	// so the emulator can never swap in a half-overwritten revolution.
+	RotationExtractor::MFMSample m_readScratch[MFM_BUFFER_MAX_TRACK_LENGTH];
+
+	// [FIX2-LOG] Diagnostic state for "emulator asked for bits but no data was served" episodes (emulator thread only)
+	// [FIX3] TRUE while the physical motor is known to be up to speed (set when spin-up completes, cleared on any hardware motor-off)
+	std::atomic<bool> m_hwMotorSpinning{ false };
+
+	// [FIX5-S1] Emulator read-rate statistics (emulator thread only): getMFMBit calls per 5 ms bucket over 100 ms windows
+	unsigned long m_dbgBitCalls = 0;
+	unsigned int m_dbgBuckets[20] = {};
+	unsigned int m_dbgWinTotal = 0;
+	// [FIX5-S2a] EMUR counts real position advance (bits), not calls
+	int m_dbgLastPos = -1;
+	unsigned int m_dbgPendingBits = 0;
+	unsigned int m_dbgWinBits = 0;
+	std::chrono::time_point<std::chrono::steady_clock> m_dbgWinStart{};
+
+	bool m_dbgNoData = false;
+	int m_dbgNoDataReason = 0;
+	int m_dbgNoDataTrack = -1;
+	unsigned long m_dbgNoDataCount = 0;
+	std::chrono::time_point<std::chrono::steady_clock> m_dbgNoDataStart;
+	std::chrono::time_point<std::chrono::steady_clock> m_dbgMotorOnTime;
+	// [FIX2-LOG] Original getMFMBit, wrapped by the logging version
+	bool getMFMBitRaw(const int mfmPositionBits);
+	void dbgTrackDataState();
 
 	// The main thread
 	std::thread* m_control;
@@ -327,6 +366,12 @@ private:
 
 	// This is called to switch to a different copy of the track so multiple revolutions can ve read
 	void internalSwitchCylinder(const int cylinder, const DiskSurface side);
+
+	// [PATCH] Same as above but the caller must already hold m_switchBufferLock
+	void internalSwitchCylinderLocked(const int cylinder, const DiskSurface side);
+
+	// [PATCH] Copy a completed revolution from m_readScratch into the shared 'next' buffer and publish it
+	void publishRevolution(const int cylinder, const DiskSurface side, const unsigned int dataLengthInBits);
 
 	// Save a new disk side and switch it in if it can be
 	void saveNextBuffer(const int cylinder, const DiskSurface side);

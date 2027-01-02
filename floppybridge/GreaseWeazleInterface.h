@@ -153,6 +153,8 @@ namespace GreaseWeazle {
 		bool			m_diskInDrive;
 		bool			m_motorIsEnabled;
 		bool			m_shouldAbortReading = false;
+		// [FIX5-S2a] Stop a running ReadFlux immediately with the "ClearComms" baud-rate signal. TRUE if it worked.
+		bool clearCommsAbortRead();
 		bool			m_pinDskChangeAvailable = false;
 		bool			m_pinWrProtectAvailable = false;
 		bool			m_isWriteProtected = false;
